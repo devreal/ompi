@@ -397,14 +397,15 @@ int mca_btl_ofi_post_recvs(mca_btl_base_module_t *module, mca_btl_ofi_context_t 
 void mca_btl_ofi_exit(void);
 
 /* thread atomics */
+/* returns true if the lock was acquired */
 static inline bool mca_btl_ofi_context_trylock(mca_btl_ofi_context_t *context)
 {
-    return (context->lock || OPAL_ATOMIC_SWAP_32(&context->lock, 1));
+    return !(context->lock || OPAL_ATOMIC_SWAP_32(&context->lock, 1));
 }
 
 static inline void mca_btl_ofi_context_lock(mca_btl_ofi_context_t *context)
 {
-    while (mca_btl_ofi_context_trylock(context))
+    while (!mca_btl_ofi_context_trylock(context))
         ;
 }
 
