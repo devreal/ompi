@@ -93,12 +93,16 @@ static int validate_info(struct fi_info *info, uint64_t required_caps, char **in
         return OPAL_ERROR;
     }
 
-    /* ofi_rxm does not fulfill FI_DELIVERY_COMPLETE requirements. Thus we
-     * exclude it if it's detected.
-     */
+    /* ofi_rxm does not promise FI_DELIVERY_COMPLETE, so it is only used
+     * when asked for (see the allow_rxm parameter) */
     if (strstr(info->fabric_attr->prov_name, "ofi_rxm")) {
-        BTL_VERBOSE(("ofi_rxm does not support FI_DELIVERY_COMPLETE"));
-        return OPAL_ERROR;
+        if (!mca_btl_ofi_component.allow_rxm) {
+            BTL_VERBOSE(("ofi_rxm does not support FI_DELIVERY_COMPLETE "
+                         "(set btl_ofi_allow_rxm to use it anyway)"));
+            return OPAL_ERROR;
+        }
+        BTL_VERBOSE(("accepting %s: remote completion relies on the endpoint "
+                     "underneath ofi_rxm", info->fabric_attr->prov_name));
     }
 
     /* we need exactly all the required bits */
@@ -218,6 +222,22 @@ static int mca_btl_ofi_component_register(void)
                                     OPAL_INFO_LVL_5,
                                     MCA_BASE_VAR_SCOPE_READONLY,
                                     &mca_btl_ofi_component.disable_hmem);
+
+    mca_btl_ofi_component.allow_rxm = false;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "allow_rxm",
+                                    "Accept providers layered on ofi_rxm, such as "
+                                    "verbs;ofi_rxm on InfiniBand. ofi_rxm passes RMA through "
+                                    "to the connected endpoint underneath and does not "
+                                    "promise FI_DELIVERY_COMPLETE, so remote completion "
+                                    "relies on that endpoint (for verbs, a reliable connected "
+                                    "queue pair completes a write once the target has "
+                                    "acknowledged it). Its atomics are carried as messages "
+                                    "and applied by the target's progress.",
+                                    MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.allow_rxm);
 
     mca_btl_ofi_component.enable_notify = true;
     mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
@@ -754,6 +774,13 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
                         && (ofi_info->caps & FI_FENCE)
                         && (OPAL_HAVE_THREAD_LOCAL || 1 == num_contexts_to_create);
     module->notify_write_flags = module->use_fence ? FI_FENCE : 0;
+    /* ofi_rxm leaves its direct RMA path without a memory descriptor for a
+     * zero-byte write over a provider that needs local registration (verbs),
+     * and crashes (libfabric 1.22). Its inject path copies into a buffer it
+     * registered itself. */
+    if (NULL != strstr(ofi_info->fabric_attr->prov_name, "ofi_rxm")) {
+        module->notify_write_flags |= FI_INJECT;
+    }
 
     /* If the domain support scalable endpoint. */
     if (domain_attr->max_ep_tx_ctx > 1 && !disable_sep) {

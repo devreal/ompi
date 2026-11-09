@@ -201,6 +201,9 @@ struct mca_btl_ofi_component_t {
 
     bool disable_hmem;
 
+    /** accept the ofi_rxm utility provider (e.g. verbs;ofi_rxm on InfiniBand) */
+    bool allow_rxm;
+
     /** offer notified RMA (immediate data that advances a counter at the
      * target) when the provider supports remote CQ data */
     bool enable_notify;
