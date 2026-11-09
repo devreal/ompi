@@ -493,7 +493,7 @@ static inline int ompi_osc_rdma_gacc_contig (ompi_osc_rdma_sync_t *sync, const v
         }
 
         if (&ompi_mpi_op_replace.op == op) {
-            return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, (void *) source, len, request);
+            return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, (void *) source, len, request, 0, NULL);
         }
 
         if (&ompi_mpi_op_no_op.op != op) {
@@ -513,7 +513,7 @@ static inline int ompi_osc_rdma_gacc_contig (ompi_osc_rdma_sync_t *sync, const v
                 return ret;
             }
 
-            return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, ptr, len, request);
+            return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, ptr, len, request, 0, NULL);
         }
 
         /* nothing more to do for this request */
@@ -522,7 +522,7 @@ static inline int ompi_osc_rdma_gacc_contig (ompi_osc_rdma_sync_t *sync, const v
         return OMPI_SUCCESS;
     }
 
-    return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, (void *) source, len, request);
+    return ompi_osc_rdma_put_contig (sync, peer, target_address, target_handle, (void *) source, len, request, 0, NULL);
 }
 
 static void ompi_osc_rdma_gacc_master_cleanup (ompi_osc_rdma_request_t *request)
@@ -913,7 +913,7 @@ static inline int cas_rdma (ompi_osc_rdma_sync_t *sync, const void *source_addr,
     do {
         ret = ompi_osc_rdma_btl_put(module, peer->data_btl_index, peer->data_endpoint,
                                     ptr, target_address, local_handle, target_handle,
-                                    len, 0, MCA_BTL_NO_ORDER,
+                                    len, 0, MCA_BTL_NO_ORDER, NULL,
                                     ompi_osc_rdma_cas_put_complete, (void *) &complete, NULL);
         if (OPAL_SUCCESS == ret || (OPAL_ERR_OUT_OF_RESOURCE != ret && OPAL_ERR_TEMP_OUT_OF_RESOURCE != ret)) {
             break;

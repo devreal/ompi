@@ -379,6 +379,9 @@ int mca_btl_ofi_finalize(mca_btl_base_module_t *btl)
         ofi_btl->rcache = NULL;
     }
 
+    /* counters are domain objects; release any a consumer left behind */
+    mca_btl_ofi_notification_finalize(ofi_btl);
+
     /* Close basic ep before closing its attached resources. */
     if (NULL != ofi_btl->ofi_endpoint && !ofi_btl->is_scalable_ep) {
         fi_close(&ofi_btl->ofi_endpoint->fid);

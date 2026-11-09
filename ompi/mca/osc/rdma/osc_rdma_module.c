@@ -170,103 +170,89 @@ void ompi_osc_rdma_notify_counters_destroy (ompi_osc_rdma_module_t *module)
     for (int i = 0 ; i < OMPI_OSC_RDMA_NOTIFY_MAX ; ++i) {
         if (NULL != module->notify_handles[i]) {
             if (NULL != btl) {
-                (void) btl->btl_deregister_notification (btl, module->notify_handles[i]);
+                (void) btl->btl_notification_destroy (btl, module->notify_handles[i]);
             }
             module->notify_handles[i] = NULL;
         }
     }
 
-    free (module->notify_peer_handles);
-    module->notify_peer_handles = NULL;
+    free (module->notify_peer_keys);
+    module->notify_peer_keys = NULL;
     module->notify_stride = 0;
     module->use_notify_counters = false;
 }
 
 /**
- * @brief can this window notify through btl notification counters?
+ * @brief can this window notify through btl notified RMA?
  *
- * Dynamic windows are excluded because a counter is bound to one registration
- * and the attached regions of a dynamic window come and go.
+ * The notification key travels with the data movement and works with the
+ * ordinary registration of whatever region an operation targets, so every
+ * window flavor (including dynamic windows) qualifies.
  */
 static bool ompi_osc_rdma_notify_counters_available (ompi_osc_rdma_module_t *module)
 {
-    return module->use_accelerated_btl && MPI_WIN_FLAVOR_DYNAMIC != module->flavor
-        && module->use_memory_registration && module->size
+    return module->use_accelerated_btl
         && !!(module->accelerated_btl->btl_flags & MCA_BTL_FLAGS_NOTIFIED_RMA);
 }
 
 /**
- * @brief attach {my_count} notification counters to the window and publish their handles
+ * @brief attach {my_count} notification counters to the window and publish their keys
  *
- * Each counter is a separate registration of the same window memory, so an
- * origin picks which counter to advance purely by choosing which registration
- * handle to target -- the adapter then counts the data movement itself and no
+ * Each counter is a btl notification. An origin picks which counter to advance
+ * by sending that counter's key along with the data (btl put_notify/get_notify),
+ * and the target's btl advances it once the operation has completed there -- no
  * follow-up atomic (nor a flush to order it behind the data) is required.
  *
  * Every rank in the group runs the same sequence of collectives here, whether
- * or not its own registrations succeeded, so that a failure on one rank makes
+ * or not its own counters were created, so that a failure on one rank makes
  * the whole window fall back rather than deadlocking the rest.
  */
 static int ompi_osc_rdma_notify_counters_setup (ompi_osc_rdma_module_t *module, int my_count, int max_count)
 {
     mca_btl_base_module_t *btl = module->accelerated_btl;
-    size_t handle_size = btl->btl_registration_handle_size;
-    ompi_osc_rdma_region_t *region;
-    unsigned char *my_handles = NULL;
-    int registered_ok = 1;
+    uint64_t *my_keys = NULL;
+    int created_ok = 1;
     int all_ok = 0;
     int ret;
 
-    /* a non-dynamic window always has exactly one region, which describes the
-     * memory the window was created over */
-    region = (ompi_osc_rdma_region_t *) module->state->regions;
-
-    module->notify_handle_size = handle_size;
     module->notify_stride = max_count;
 
-    module->notify_peer_handles = calloc ((size_t) ompi_comm_size (module->comm) * (size_t) max_count,
-                                          handle_size);
-    my_handles = calloc ((size_t) max_count, handle_size);
+    module->notify_peer_keys = calloc ((size_t) ompi_comm_size (module->comm) * (size_t) max_count,
+                                       sizeof (uint64_t));
+    my_keys = calloc ((size_t) max_count, sizeof (uint64_t));
 
-    if (NULL == module->notify_peer_handles || NULL == my_handles) {
-        registered_ok = 0;
+    if (NULL == module->notify_peer_keys || NULL == my_keys) {
+        created_ok = 0;
     }
 
-    for (int i = 0 ; registered_ok && i < my_count ; ++i) {
-        mca_btl_base_registration_handle_t *handle = NULL;
-
-        module->notify_handles[i] = btl->btl_register_notification (btl,
-                                                                    (void *) (intptr_t) region->base,
-                                                                    (size_t) region->len,
-                                                                    MCA_BTL_REG_FLAG_ACCESS_ANY, &handle);
-        if (OPAL_UNLIKELY(NULL == module->notify_handles[i])) {
-            /* leaving some indices counted by the adapter and others not would
+    for (int i = 0 ; created_ok && i < my_count ; ++i) {
+        ret = btl->btl_notification_create (btl, &module->notify_handles[i], my_keys + i);
+        if (OPAL_UNLIKELY(OPAL_SUCCESS != ret)) {
+            /* leaving some indices counted by the btl and others not would
              * be worse than not using counters at all */
-            registered_ok = 0;
+            module->notify_handles[i] = NULL;
+            created_ok = 0;
             break;
         }
-
-        memcpy (my_handles + (size_t) i * handle_size, handle, handle_size);
     }
 
-    ret = module->comm->c_coll->coll_allreduce (&registered_ok, &all_ok, 1, MPI_INT, MPI_MIN, module->comm,
+    ret = module->comm->c_coll->coll_allreduce (&created_ok, &all_ok, 1, MPI_INT, MPI_MIN, module->comm,
                                                 module->comm->c_coll->coll_allreduce_module);
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         all_ok = 0;
     }
 
     if (!all_ok) {
-        free (my_handles);
+        free (my_keys);
         ompi_osc_rdma_notify_counters_destroy (module);
         /* not an error: the caller notifies with atomics instead */
         return OMPI_SUCCESS;
     }
 
-    ret = module->comm->c_coll->coll_allgather (my_handles, (int) ((size_t) max_count * handle_size), MPI_BYTE,
-                                                module->notify_peer_handles,
-                                                (int) ((size_t) max_count * handle_size), MPI_BYTE,
+    ret = module->comm->c_coll->coll_allgather (my_keys, max_count, MPI_UINT64_T,
+                                                module->notify_peer_keys, max_count, MPI_UINT64_T,
                                                 module->comm, module->comm->c_coll->coll_allgather_module);
-    free (my_handles);
+    free (my_keys);
 
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         ompi_osc_rdma_notify_counters_destroy (module);
@@ -285,8 +271,8 @@ static int ompi_osc_rdma_notify_counters_setup (ompi_osc_rdma_module_t *module, 
  *
  * Remote origins increment this counter with btl atomics in both notification
  * modes: a window that notifies through btl notification counters still falls
- * back to the state counter for every transfer the adapter cannot count
- * (non-contiguous datatypes, transfers over the put limit, gets). The
+ * back to the state counter for every transfer the btl does not carry (origins
+ * on this node that reach the window with loads and stores, empty transfers). The
  * read-and-zero therefore has to be atomic with respect to btl atomics. Use a
  * CPU atomic only when the peer flags indicate it is safe to mix CPU and btl
  * atomics, otherwise loop over a btl compare-and-swap on our own state.
@@ -340,9 +326,9 @@ int ompi_osc_rdma_win_get_notify_value (struct ompi_win_t *win, int notify, OMPI
 
     /* the standard's usage model is polling this function until a counter
      * reaches a threshold. progress the module so counter updates arrive even
-     * when the btl requires target-side progress (emulated atomics). this
-     * applies with btl notification counters too, since the state counter
-     * still carries every notification the adapter cannot count */
+     * when the btl requires target-side progress: btl notification counters
+     * only advance when progress processes the completions that carry them,
+     * and emulated atomics update the state counter the same way */
     ompi_osc_rdma_progress (module);
 
     if (module->use_notify_counters) {
@@ -356,7 +342,7 @@ int ompi_osc_rdma_win_get_notify_value (struct ompi_win_t *win, int notify, OMPI
         }
 
         /* origins on this node reach the window with a direct copy that the
-         * adapter never sees, so their notifications land in the state counter
+         * btl never sees, so their notifications land in the state counter
          * instead. both count operations on this index, so the value the
          * standard asks for is their sum. */
         *value = (OMPI_MPI_COUNT_TYPE) (hardware - module->notify_reset_base[notify]
@@ -398,7 +384,7 @@ int ompi_osc_rdma_win_reset_notify_value (struct ompi_win_t *win, int notify, OM
             return ret;
         }
 
-        /* the adapter's counter is monotonic and cannot be zeroed, so record
+        /* the btl's counter is monotonic and is never zeroed, so record
          * where this reset happened and report differences from there. any
          * increment that lands between the read above and the store below is
          * simply attributed to the next interval, which is what an atomic
@@ -484,10 +470,11 @@ int ompi_osc_rdma_win_set_num_notify (struct ompi_win_t *win, struct opal_info_t
         return ret;
     }
 
-    /* A hardware counter cannot be zeroed, so rather than track a reset base
-     * for a counter nobody has used yet, drop the existing registrations and
-     * attach fresh ones. This call is collective and no access epoch is open,
-     * so no origin can be holding a handle we are about to invalidate. */
+    /* A btl counter is never zeroed, so rather than track a reset base for a
+     * counter nobody has used yet, drop the existing counters and attach fresh
+     * ones. This call is collective and no access epoch is open, so no origin
+     * can be about to use a key we are about to invalidate, and the btl drops
+     * any late notification for a destroyed counter. */
     ompi_osc_rdma_notify_counters_destroy (module);
     memset (module->notify_reset_base, 0, sizeof (module->notify_reset_base));
 
@@ -512,7 +499,7 @@ int ompi_osc_rdma_win_set_num_notify (struct ompi_win_t *win, struct opal_info_t
 
     if (all_supported) {
         /* falls back silently (leaving use_notify_counters clear) if the
-         * adapter will not hand out counters everywhere */
+         * btl will not hand out counters everywhere */
         ret = ompi_osc_rdma_notify_counters_setup (module, my_count, max_count);
     }
 

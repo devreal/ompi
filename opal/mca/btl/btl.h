@@ -273,20 +273,18 @@ typedef uint8_t mca_btl_base_tag_t;
  */
 #define MCA_BTL_FLAGS_RDMA_REMOTE_COMPLETION 0x800000
 
-/** The BTL can associate a hardware notification counter with a memory
- * region. The counter is incremented by the network adapter at the target
- * once a remote operation on that region has completed there, without any
- * involvement of the target's CPU.
+/** The BTL can carry a notification with an RDMA operation. A notification
+ * is a counter local to the process that created it, named to origins by a
+ * key. btl_put_notify and btl_get_notify deliver that key to the target
+ * alongside the data movement (e.g. as immediate data), and the target
+ * increments the named counter by one once the operation has completed in its
+ * memory. This lets a consumer implement RMA-with-notification with the data
+ * movement itself rather than a transfer followed by a separate atomic.
  *
- * A BTL that sets this flag must provide btl_register_notification,
- * btl_deregister_notification, btl_notification_read and
- * btl_notification_wait. The registration handle returned alongside the
- * counter is an ordinary handle: an origin uses it as the remote handle of
- * a btl_put, and the counter at the target counts those operations. Only
- * operations that modify the region (puts and atomics) are counted; a
- * btl_get through the handle is not. This lets a consumer implement
- * RMA-with-notification for writes with a single network operation rather
- * than a data transfer followed by a separate atomic update.
+ * A BTL that sets this flag must provide btl_notification_create,
+ * btl_notification_destroy, btl_notification_read, btl_notification_wait,
+ * btl_put_notify and btl_get_notify. Delivery may require the target to
+ * progress the BTL.
  */
 #define MCA_BTL_FLAGS_NOTIFIED_RMA 0x1000000
 
@@ -531,6 +529,22 @@ OPAL_DECLSPEC OBJ_CLASS_DECLARATION(mca_btl_base_descriptor_t);
  * signaled operations are not supported.
  */
 #define MCA_BTL_DES_FLAGS_SIGNAL 0x0040
+
+/* Hint for btl_put, btl_get, btl_put_notify and btl_get_notify: the caller
+ * will post another RDMA operation immediately after this one returns, so the
+ * BTL may defer handing this one to the network (e.g. ringing a doorbell)
+ * until it can do so for both. A caller that sets this flag must follow it
+ * with an operation that does not. BTLs that cannot use the hint ignore it.
+ */
+#define MCA_BTL_DES_FLAGS_RDMA_MORE 0x0080
+
+/* btl_put_notify and btl_get_notify only: do not deliver this operation (or
+ * its notification) to the target until every RDMA operation the calling
+ * thread previously posted to the same endpoint has completed there. Used to
+ * make a single notification cover a transfer that was split into several
+ * operations.
+ */
+#define MCA_BTL_DES_FLAGS_RDMA_FENCE 0x0100
 
 /**
  * Maximum number of allowed segments in src/dst fields of a descriptor.
@@ -1187,65 +1201,58 @@ typedef int (*mca_btl_base_module_flush_fn_t)(struct mca_btl_base_module_t *btl,
                                               struct mca_btl_base_endpoint_t *endpoint);
 
 /**
- * @brief Opaque handle to a hardware notification counter.
+ * @brief Opaque handle to a notification counter.
  *
  * The contents are private to the BTL. A notification is always local to the
- * process that created it; it cannot be passed to or read by a peer.
+ * process that created it; peers name it by the key returned when it was
+ * created.
  */
 struct mca_btl_base_notification_t;
 typedef struct mca_btl_base_notification_t mca_btl_base_notification_t;
 
 /**
- * @brief Register a memory region and bind a notification counter to it
+ * @brief Create a notification counter
  *
- * Registers [base, base + size) and associates a hardware counter with the
- * registration. The counter starts at zero and is incremented by the network
- * adapter once per completed remote operation that modifies the region (a
- * put or an atomic), after the data movement has completed at this process.
- * Remote reads of the region are not counted.
- *
- * The same memory may be registered this way more than once. Each such
- * registration yields a distinct handle and a distinct counter, so a consumer
- * that needs several independent counters over one buffer can obtain them by
- * registering the buffer once per counter and publishing a different handle to
- * origins for each. Registrations consume adapter resources, so callers should
+ * The counter starts at zero and is incremented by one for every
+ * btl_put_notify or btl_get_notify that names {key} and targets this process,
+ * once the operation has completed here. The key is only meaningful to this
+ * BTL module on this process; a consumer publishes it to the origins that
+ * should be able to notify. Counters consume BTL resources, so callers should
  * not create more than they need.
  *
- * Ownership of both the notification and the registration handle passes to the
- * caller; both are released by btl_deregister_notification.
+ * @param[IN]  btl           BTL module
+ * @param[OUT] notification  New notification
+ * @param[OUT] key           Key origins pass to btl_put_notify/btl_get_notify
  *
- * @param[IN]  btl     BTL module
- * @param[IN]  base    Pointer to start of region
- * @param[IN]  size    Size of region
- * @param[IN]  flags   Registration flags including access permissions
- * @param[OUT] handle  Registration handle to publish to origins
- *
- * @returns a notification handle, or NULL if the region could not be
- * registered or no counter could be associated with it.
+ * @retval OPAL_SUCCESS                The counter was created
+ * @retval OPAL_ERR_OUT_OF_RESOURCE    No more counters are available
  */
-typedef struct mca_btl_base_notification_t *(*mca_btl_base_module_register_notification_fn_t)(
-    struct mca_btl_base_module_t *btl, void *base, size_t size, uint32_t flags,
-    struct mca_btl_base_registration_handle_t **handle);
+typedef int (*mca_btl_base_module_notification_create_fn_t)(
+    struct mca_btl_base_module_t *btl, struct mca_btl_base_notification_t **notification,
+    uint64_t *key);
 
 /**
- * @brief Release a notification counter and its memory registration
+ * @brief Release a notification counter
  *
- * No remote operation may target the associated region after this call.
+ * Operations that name the counter's key and arrive after this call are
+ * discarded, even if a later btl_notification_create hands out the same
+ * resources again.
  *
  * @param[IN] btl           BTL module the notification was created with
  * @param[IN] notification  Notification to release
  */
-typedef int (*mca_btl_base_module_deregister_notification_fn_t)(
+typedef int (*mca_btl_base_module_notification_destroy_fn_t)(
     struct mca_btl_base_module_t *btl, struct mca_btl_base_notification_t *notification);
 
 /**
  * @brief Read the current value of a notification counter
  *
- * This is a local operation and does not guarantee progress of outstanding
- * operations. The value is monotonically non-decreasing for the lifetime of
- * the notification; the BTL never resets it. A consumer that needs to reset a
- * counter should record the value at reset time and subtract it from
- * subsequent reads, which avoids racing against increments still in flight.
+ * This is a local operation and does not progress the BTL, so notifications
+ * that have arrived but not been processed yet are not included. The value is
+ * monotonically non-decreasing for the lifetime of the notification; the BTL
+ * never resets it. A consumer that needs to reset a counter should record the
+ * value at reset time and subtract it from subsequent reads, which avoids
+ * racing against increments still in flight.
  *
  * @param[IN]  btl           BTL module
  * @param[IN]  notification  Notification to read
@@ -1258,23 +1265,60 @@ typedef int (*mca_btl_base_module_notification_read_fn_t)(
 /**
  * @brief Wait for a notification counter to reach a threshold
  *
- * Blocks until the counter is greater than or equal to threshold, or until
- * timeout milliseconds have elapsed. A timeout of 0 polls once and returns
- * immediately; a negative timeout blocks indefinitely.
- *
- * Returns OPAL_SUCCESS if the threshold was reached and OPAL_ERR_TIMEOUT if it
- * was not. Because this call may block inside the adapter or the kernel, a
- * caller that must also guarantee MPI progress should either use a short
- * timeout or poll with btl_notification_read instead.
+ * Progresses the BTL until the counter is greater than or equal to threshold,
+ * or until timeout milliseconds have elapsed. A timeout of 0 polls once and
+ * returns immediately; a negative timeout waits indefinitely.
  *
  * @param[IN] btl           BTL module
  * @param[IN] notification  Notification to wait on
  * @param[IN] threshold     Counter value to wait for
- * @param[IN] timeout       Milliseconds to wait, or negative to block
+ * @param[IN] timeout       Milliseconds to wait, or negative to wait forever
+ *
+ * @retval OPAL_SUCCESS      The threshold was reached
+ * @retval OPAL_ERR_TIMEOUT  It was not reached in time
  */
 typedef int (*mca_btl_base_module_notification_wait_fn_t)(
     struct mca_btl_base_module_t *btl, struct mca_btl_base_notification_t *notification,
     uint64_t threshold, int timeout);
+
+/**
+ * @brief Initiate an asynchronous put that notifies the target
+ *
+ * Same as btl_put, and in addition increments the counter that {key} names at
+ * the target once the data has been placed there. The counter is incremented
+ * exactly once per call. The completion callback is not called before the
+ * notification has been delivered, so a btl_flush covers it.
+ *
+ * A zero-byte put is allowed and only delivers the notification.
+ *
+ * Accepts MCA_BTL_DES_FLAGS_RDMA_MORE and MCA_BTL_DES_FLAGS_RDMA_FENCE in
+ * {flags}; the other parameters and return values are as for btl_put.
+ */
+typedef int (*mca_btl_base_module_put_notify_fn_t)(
+    struct mca_btl_base_module_t *btl, struct mca_btl_base_endpoint_t *endpoint,
+    void *local_address, uint64_t remote_address,
+    struct mca_btl_base_registration_handle_t *local_handle,
+    struct mca_btl_base_registration_handle_t *remote_handle, size_t size, int flags, int order,
+    uint64_t key, mca_btl_base_rdma_completion_fn_t cbfunc, void *cbcontext, void *cbdata);
+
+/**
+ * @brief Initiate an asynchronous get that notifies the target
+ *
+ * Same as btl_get, and in addition increments the counter that {key} names at
+ * the target once the data has been read from its memory, i.e. once the
+ * target may overwrite the source buffer. The counter is incremented exactly
+ * once per call. The completion callback is not called before the
+ * notification has been delivered, so a btl_flush covers it.
+ *
+ * Accepts MCA_BTL_DES_FLAGS_RDMA_MORE and MCA_BTL_DES_FLAGS_RDMA_FENCE in
+ * {flags}; the other parameters and return values are as for btl_get.
+ */
+typedef int (*mca_btl_base_module_get_notify_fn_t)(
+    struct mca_btl_base_module_t *btl, struct mca_btl_base_endpoint_t *endpoint,
+    void *local_address, uint64_t remote_address,
+    struct mca_btl_base_registration_handle_t *local_handle,
+    struct mca_btl_base_registration_handle_t *remote_handle, size_t size, int flags, int order,
+    uint64_t key, mca_btl_base_rdma_completion_fn_t cbfunc, void *cbcontext, void *cbdata);
 
 /**
  * BTL module interface functions and attributes.
@@ -1354,10 +1398,12 @@ struct mca_btl_base_module_t {
 
             /* notification counters. only valid when the BTL sets
              * MCA_BTL_FLAGS_NOTIFIED_RMA */
-            mca_btl_base_module_register_notification_fn_t btl_register_notification;
-            mca_btl_base_module_deregister_notification_fn_t btl_deregister_notification;
+            mca_btl_base_module_notification_create_fn_t btl_notification_create;
+            mca_btl_base_module_notification_destroy_fn_t btl_notification_destroy;
             mca_btl_base_module_notification_read_fn_t btl_notification_read;
             mca_btl_base_module_notification_wait_fn_t btl_notification_wait;
+            mca_btl_base_module_put_notify_fn_t btl_put_notify;
+            mca_btl_base_module_get_notify_fn_t btl_get_notify;
         };
         unsigned char padding[256]; /**< padding to future-proof the
                                        btl module */

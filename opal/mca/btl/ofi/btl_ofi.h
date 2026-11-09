@@ -75,6 +75,7 @@ enum mca_btl_ofi_hdr_type {
     MCA_BTL_OFI_TYPE_AOP,
     MCA_BTL_OFI_TYPE_AFOP,
     MCA_BTL_OFI_TYPE_CSWAP,
+    MCA_BTL_OFI_TYPE_GET_NOTIFY,
     MCA_BTL_OFI_TYPE_SEND,
     MCA_BTL_OFI_TYPE_RECV,
     MCA_BTL_OFI_TYPE_TOTAL
@@ -98,6 +99,12 @@ struct mca_btl_ofi_context_t {
     opal_free_list_t rdma_comp_list;
     opal_free_list_t frag_comp_list;
     opal_free_list_t frag_list;
+
+    /* get_notify completions whose notification write could not be posted
+     * from the completion path yet (the provider returned FI_EAGAIN). the
+     * lock is a leaf: nothing else is acquired while it is held */
+    opal_list_t notify_pending;
+    opal_atomic_lock_t notify_pending_lock;
 
     /* for thread locking */
     opal_atomic_int32_t lock;
@@ -128,9 +135,29 @@ struct mca_btl_ofi_module_t {
     bool use_virt_addr;
     bool is_scalable_ep;
     bool use_fi_mr_bind;
-    /** the domain was opened with FI_MR_RMA_EVENT: memory regions registered
-     * for a notification counter are created disabled and need fi_mr_enable */
-    bool use_mr_rma_event;
+
+    /** notified RMA: notification keys travel as remote CQ data, the CQs use
+     * FI_CQ_FORMAT_DATA and the receive side is bound so remote writes that
+     * carry data generate a completion here */
+    bool use_notify;
+    /** the endpoint honours FI_FENCE, which orders a notification behind all
+     * earlier operations to the same peer without involving the CPU */
+    bool use_fence;
+    /** flags added to the zero-byte write that carries a get_notify's key
+     * (see mca_btl_ofi_init_device) */
+    uint64_t notify_write_flags;
+
+    /** notification counters indexed by the slot part of their key, each
+     * with the slot's generation, which is folded into the key so that a late
+     * notification for a destroyed counter is not credited to its successor.
+     * a slot is only written with every context lock held, so a progress
+     * thread that holds its context lock can use an entry without further
+     * locking */
+    struct mca_btl_ofi_notify_slot_t {
+        struct mca_btl_base_notification_t *notify;
+        uint16_t generation;
+    } *notify_table;
+    int notify_table_size;
 
     opal_atomic_int64_t outstanding_rdma;
     opal_atomic_int64_t outstanding_send;
@@ -174,10 +201,15 @@ struct mca_btl_ofi_component_t {
 
     bool disable_hmem;
 
-    /** request FI_RMA_EVENT so that notification counters can be bound to
-     * memory regions. optional: if no provider offers it the query is retried
-     * without it. */
-    bool enable_rma_event;
+    /** offer notified RMA (immediate data that advances a counter at the
+     * target) when the provider supports remote CQ data */
+    bool enable_notify;
+    /** order notifications with FI_FENCE (mca_base_var_enum_auto_bool): auto
+     * (-1) when the provider offers it and is not known to mishandle it, false
+     * never, true whenever offered */
+    int notify_use_fence;
+    /** maximum number of notification counters per module */
+    int notify_max;
 
     /** All BTL OFI modules (1 per tl) */
     mca_btl_ofi_module_t *modules[MCA_BTL_OFI_MAX_MODULES];
@@ -257,6 +289,18 @@ struct mca_btl_ofi_rdma_completion_t {
     mca_btl_base_rdma_completion_fn_t cbfunc;
     void *cbcontext;
     void *cbdata;
+
+    /* get_notify only, kept last so other operations do not touch these cache
+     * lines: the read and the zero-byte write that carries the notification
+     * are separate libfabric operations, each needing its own context. the
+     * callback runs once both have completed. both complete on the same CQ,
+     * under that context's lock, so pending_ops needs no atomics */
+    mca_btl_ofi_completion_context_t notify_ctx;
+    uint64_t remote_address;
+    uint64_t rkey;
+    uint64_t notify_key;
+    int pending_ops;
+    int status;
 };
 typedef struct mca_btl_ofi_rdma_completion_t mca_btl_ofi_rdma_completion_t;
 
@@ -374,19 +418,41 @@ int mca_btl_ofi_reg_mem(void *reg_data, void *base, size_t size,
                         mca_rcache_base_registration_t *reg);
 int mca_btl_ofi_dereg_mem(void *reg_data, mca_rcache_base_registration_t *reg);
 
-/* hardware notification counters. only installed on the module when the
- * selected provider reports FI_RMA_EVENT. */
-struct mca_btl_base_notification_t *
-mca_btl_ofi_register_notification(mca_btl_base_module_t *btl, void *base, size_t size,
-                                  uint32_t flags, mca_btl_base_registration_handle_t **handle);
-int mca_btl_ofi_deregister_notification(mca_btl_base_module_t *btl,
-                                        struct mca_btl_base_notification_t *notification);
+/* notified RMA. only installed on the module when the selected provider
+ * supports remote CQ data (see use_notify). */
+int mca_btl_ofi_notification_create(mca_btl_base_module_t *btl,
+                                    struct mca_btl_base_notification_t **notification,
+                                    uint64_t *key);
+int mca_btl_ofi_notification_destroy(mca_btl_base_module_t *btl,
+                                     struct mca_btl_base_notification_t *notification);
 int mca_btl_ofi_notification_read(mca_btl_base_module_t *btl,
                                   struct mca_btl_base_notification_t *notification,
                                   uint64_t *value);
 int mca_btl_ofi_notification_wait(mca_btl_base_module_t *btl,
                                   struct mca_btl_base_notification_t *notification,
                                   uint64_t threshold, int timeout);
+int mca_btl_ofi_put_notify(mca_btl_base_module_t *btl, struct mca_btl_base_endpoint_t *endpoint,
+                           void *local_address, uint64_t remote_address,
+                           mca_btl_base_registration_handle_t *local_handle,
+                           mca_btl_base_registration_handle_t *remote_handle, size_t size,
+                           int flags, int order, uint64_t key,
+                           mca_btl_base_rdma_completion_fn_t cbfunc, void *cbcontext,
+                           void *cbdata);
+int mca_btl_ofi_get_notify(mca_btl_base_module_t *btl, struct mca_btl_base_endpoint_t *endpoint,
+                           void *local_address, uint64_t remote_address,
+                           mca_btl_base_registration_handle_t *local_handle,
+                           mca_btl_base_registration_handle_t *remote_handle, size_t size,
+                           int flags, int order, uint64_t key,
+                           mca_btl_base_rdma_completion_fn_t cbfunc, void *cbcontext,
+                           void *cbdata);
+/* post the zero-byte write that delivers a get_notify notification. returns
+ * -FI_EAGAIN if the provider cannot take it yet */
+int mca_btl_ofi_post_notify_write(mca_btl_ofi_context_t *context,
+                                  mca_btl_ofi_rdma_completion_t *comp);
+/* credit a notification that arrived as remote CQ data. called from progress
+ * with the context lock held */
+void mca_btl_ofi_notification_deliver(mca_btl_ofi_module_t *module, uint64_t key);
+void mca_btl_ofi_notification_finalize(mca_btl_ofi_module_t *module);
 
 int mca_btl_ofi_context_progress(mca_btl_ofi_context_t *context);
 
@@ -413,6 +479,27 @@ static inline void mca_btl_ofi_context_unlock(mca_btl_ofi_context_t *context)
 {
     opal_atomic_mb();
     context->lock = 0;
+}
+
+/* post the zero-byte write that delivers a get_notify notification, or, if
+ * the provider cannot take it yet, queue it for progress to retry (see
+ * mca_btl_ofi_context_progress). returns 0 once posted or queued */
+static inline int mca_btl_ofi_post_or_queue_notify_write(mca_btl_ofi_context_t *context,
+                                                         mca_btl_ofi_rdma_completion_t *comp)
+{
+    int ret = mca_btl_ofi_post_notify_write(context, comp);
+
+    if (OPAL_UNLIKELY(-FI_EAGAIN == ret)) {
+        opal_atomic_lock(&context->notify_pending_lock);
+        opal_list_append(&context->notify_pending, (opal_list_item_t *) comp);
+        opal_atomic_unlock(&context->notify_pending_lock);
+        return 0;
+    }
+    if (OPAL_UNLIKELY(0 != ret)) {
+        BTL_ERROR(("fi_writemsg failed with %d:%s", ret, fi_strerror(-ret)));
+    }
+
+    return ret;
 }
 
 END_C_DECLS

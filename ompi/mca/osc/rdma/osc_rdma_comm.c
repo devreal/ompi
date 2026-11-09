@@ -52,7 +52,7 @@ static inline void ompi_osc_rdma_cleanup_rdma (ompi_osc_rdma_sync_t *sync, bool 
 
 static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t source_address,
                                      mca_btl_base_registration_handle_t *source_handle, void *target_buffer, size_t size,
-                                     ompi_osc_rdma_request_t *request);
+                                     ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key);
 
 static void ompi_osc_get_data_complete (struct mca_btl_base_module_t *btl, struct mca_btl_base_endpoint_t *endpoint,
                                         void *local_address, mca_btl_base_registration_handle_t *local_handle,
@@ -108,7 +108,7 @@ int ompi_osc_get_data_blocking (ompi_osc_rdma_module_t *module, uint8_t btl_inde
     do {
         ret = ompi_osc_rdma_btl_get(module, btl_index, endpoint, ptr, aligned_addr,
                                     local_handle, source_handle, aligned_len, 0, MCA_BTL_NO_ORDER,
-                                    ompi_osc_get_data_complete, (void *) &read_complete, NULL);
+                                    NULL, ompi_osc_get_data_complete, (void *) &read_complete, NULL);
         if (!ompi_osc_rdma_oor (ret)) {
             break;
         }
@@ -157,6 +157,8 @@ int ompi_osc_get_data_blocking (ompi_osc_rdma_module_t *module, uint8_t btl_inde
  * @param[in] size            number of bytes to transfer
  * @param[in] module          osc rdma module
  * @param[in] request         osc rdma request if used (can be NULL)
+ * @param[in] flags           btl flags for the transfer (MCA_BTL_DES_FLAGS_RDMA_*)
+ * @param[in] notify_key      if not NULL, notify the target with this btl notification key
  *
  * @returns OMPI_SUCCESS on success
  * @returns OMPI_ERR_OUT_OF_RESOURCE on temporary error
@@ -166,7 +168,7 @@ int ompi_osc_get_data_blocking (ompi_osc_rdma_module_t *module, uint8_t btl_inde
  */
 typedef int (*ompi_osc_rdma_fn_t) (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t remote_address,
                                    mca_btl_base_registration_handle_t *remote_handle, void *local_address, size_t size,
-                                   ompi_osc_rdma_request_t *request);
+                                   ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key);
 
 /**
  * @brief break down rdma transaction into contiguous regions
@@ -184,15 +186,21 @@ typedef int (*ompi_osc_rdma_fn_t) (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_pee
  * @param[in] max_rdma_len     maximum length of an rdma request (usually btl limitation)
  * @param[in] rdma_fn          function to use for contiguous rdma operations
  * @param[in] alloc_reqs       true if rdma_fn requires a valid request object (any allocated objects will be marked internal)
+ * @param[in] notify_key       if not NULL, notify the target with this btl notification key once the whole
+ *                             transfer has completed there
  *
  * This function does the work of breaking a non-contiguous rdma transfer into contiguous components. It will
  * continue to submit rdma transfers until the entire region is transferred or a fatal error occurs.
+ *
+ * Every transfer but the last is posted with MCA_BTL_DES_FLAGS_RDMA_MORE so the btl can batch them on their way
+ * to the network. A notification rides on the last transfer, fenced behind the earlier ones so the target is only
+ * told once all of the data is in place, and so is delivered exactly once per call.
  */
 static int ompi_osc_rdma_master_noncontig (ompi_osc_rdma_sync_t *sync, void *local_address, size_t local_count, ompi_datatype_t *local_datatype,
                                            ompi_osc_rdma_peer_t *peer, uint64_t remote_address,
                                            mca_btl_base_registration_handle_t *remote_handle, size_t remote_count,
                                            ompi_datatype_t *remote_datatype, ompi_osc_rdma_request_t *request, const size_t max_rdma_len,
-                                           const ompi_osc_rdma_fn_t rdma_fn, const bool alloc_reqs)
+                                           const ompi_osc_rdma_fn_t rdma_fn, const bool alloc_reqs, const uint64_t *notify_key)
 {
     ompi_osc_rdma_module_t *module = sync->module;
     struct iovec local_iovec[OMPI_OSC_RDMA_DECODE_MAX], remote_iovec[OMPI_OSC_RDMA_DECODE_MAX];
@@ -201,11 +209,18 @@ static int ompi_osc_rdma_master_noncontig (ompi_osc_rdma_sync_t *sync, void *loc
     uint32_t local_iov_index, remote_iov_index;
     /* needed for opal_convertor_raw but not used */
     size_t local_size, remote_size, rdma_len;
+    size_t total_size, scheduled = 0;
     ompi_osc_rdma_request_t *subreq;
+    bool done, last, force_flush = false;
+    int flags;
     int ret;
-    bool done;
 
     subreq = NULL;
+
+    /* the convertors cannot tell whether a segment is the last one (the final decode may come back empty), so
+     * count bytes instead */
+    ompi_datatype_type_size (remote_datatype, &total_size);
+    total_size *= remote_count;
 
     OSC_RDMA_VERBOSE(MCA_BASE_VERBOSE_TRACE, "scheduling rdma on non-contiguous datatype(s) or large region");
 
@@ -274,8 +289,19 @@ static int ompi_osc_rdma_master_noncontig (ompi_osc_rdma_sync_t *sync, void *loc
                              local_iovec[local_iov_index].iov_base, remote_iovec[remote_iov_index].iov_base,
                              (unsigned long) remote_iovec[remote_iov_index].iov_len);
 
+            last = (scheduled + rdma_len == total_size);
+            if (last) {
+                /* fence the notification behind the earlier pieces, if any */
+                flags = (NULL != notify_key && 0 != scheduled) ? MCA_BTL_DES_FLAGS_RDMA_FENCE : 0;
+            } else {
+                /* once the btl has pushed back, post without the hint so it hands everything it has
+                 * batched to the network instead of waiting for more */
+                flags = force_flush ? 0 : MCA_BTL_DES_FLAGS_RDMA_MORE;
+            }
+
             ret = rdma_fn (sync, peer, (uint64_t) (intptr_t) remote_iovec[remote_iov_index].iov_base, remote_handle,
-                           local_iovec[local_iov_index].iov_base, rdma_len, subreq);
+                           local_iovec[local_iov_index].iov_base, rdma_len, subreq, flags,
+                           last ? notify_key : NULL);
             if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
                 if (OPAL_UNLIKELY(OMPI_ERR_OUT_OF_RESOURCE != ret)) {
                     if (request) {
@@ -291,10 +317,13 @@ static int ompi_osc_rdma_master_noncontig (ompi_osc_rdma_sync_t *sync, void *loc
                 }
 
                 /* progress and try again */
+                force_flush = true;
                 ompi_osc_rdma_progress (module);
                 continue;
             }
             subreq = NULL;
+            force_flush = false;
+            scheduled += rdma_len;
 
             /* adjust io vectors */
             local_iovec[local_iov_index].iov_len -= rdma_len;
@@ -328,7 +357,8 @@ static inline int ompi_osc_rdma_master (ompi_osc_rdma_sync_t *sync, void *local_
                                         uint64_t remote_address, mca_btl_base_registration_handle_t *remote_handle,
                                         size_t remote_count, ompi_datatype_t *remote_datatype,
                                         ompi_osc_rdma_request_t *request, const size_t max_rdma_len,
-                                        const ompi_osc_rdma_fn_t rdma_fn, const bool alloc_reqs)
+                                        const ompi_osc_rdma_fn_t rdma_fn, const bool alloc_reqs,
+                                        const uint64_t *notify_key)
 {
     size_t rdma_len;
     ptrdiff_t lb, extent;
@@ -359,7 +389,8 @@ static inline int ompi_osc_rdma_master (ompi_osc_rdma_sync_t *sync, void *local_
                          rdma_len);
 
         do {
-            ret = rdma_fn (sync, peer, remote_address, remote_handle, local_address, rdma_len, request);
+            ret = rdma_fn (sync, peer, remote_address, remote_handle, local_address, rdma_len, request, 0,
+                           notify_key);
             if (OPAL_LIKELY(OPAL_SUCCESS == ret)) {
                 return OMPI_SUCCESS;
             }
@@ -370,7 +401,7 @@ static inline int ompi_osc_rdma_master (ompi_osc_rdma_sync_t *sync, void *local_
 
     return ompi_osc_rdma_master_noncontig (sync, local_address, local_count, local_datatype, peer, remote_address,
                                            remote_handle, remote_count, remote_datatype, request,
-                                           max_rdma_len, rdma_fn, alloc_reqs);
+                                           max_rdma_len, rdma_fn, alloc_reqs, notify_key);
 }
 
 static int ompi_osc_rdma_copy_local (const void *source, size_t source_count, ompi_datatype_t *source_datatype,
@@ -454,7 +485,8 @@ static void ompi_osc_rdma_put_complete_flush (struct mca_btl_base_module_t *btl,
 static int ompi_osc_rdma_put_real (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t target_address,
                                    mca_btl_base_registration_handle_t *target_handle, void *ptr,
                                    mca_btl_base_registration_handle_t *local_handle, size_t size,
-                                   mca_btl_base_rdma_completion_fn_t cb, void *context, void *cbdata) {
+                                   mca_btl_base_rdma_completion_fn_t cb, void *context, void *cbdata,
+                                   int flags, const uint64_t *notify_key) {
     ompi_osc_rdma_module_t *module = sync->module;
     int ret;
 
@@ -467,7 +499,7 @@ static int ompi_osc_rdma_put_real (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_pee
     do {
         ret = ompi_osc_rdma_btl_put(module, peer->data_btl_index, peer->data_endpoint,
                                     ptr, target_address, local_handle, target_handle,
-                                    size, 0, MCA_BTL_NO_ORDER, cb, context, cbdata);
+                                    size, flags, MCA_BTL_NO_ORDER, notify_key, cb, context, cbdata);
         if (OPAL_UNLIKELY(OMPI_SUCCESS == ret)) {
             return OMPI_SUCCESS;
         }
@@ -477,6 +509,9 @@ static int ompi_osc_rdma_put_real (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_pee
         if (!ompi_osc_rdma_oor (ret)) {
             break;
         }
+
+        /* the btl pushed back: don't ask it to hold this one for more */
+        flags &= ~MCA_BTL_DES_FLAGS_RDMA_MORE;
 
         /* spin a bit on progress */
         ompi_osc_rdma_progress (module);
@@ -489,7 +524,7 @@ static int ompi_osc_rdma_put_real (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_pee
 
 int ompi_osc_rdma_put_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t target_address,
                               mca_btl_base_registration_handle_t *target_handle, void *source_buffer, size_t size,
-                              ompi_osc_rdma_request_t *request)
+                              ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key)
 {
     ompi_osc_rdma_module_t *module = sync->module;
     mca_btl_base_registration_handle_t *local_handle = NULL;
@@ -543,7 +578,7 @@ int ompi_osc_rdma_put_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *
     }
 
     ret = ompi_osc_rdma_put_real (sync, peer, target_address, target_handle, ptr, local_handle, size, cbfunc,
-                                  cbcontext, frag);
+                                  cbcontext, frag, flags, notify_key);
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         ompi_osc_rdma_cleanup_rdma (sync, false, frag, local_handle, request);
     }
@@ -607,7 +642,7 @@ static int ompi_osc_rdma_get_partial (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_
     subreq->parent_request = request;
     (void) OPAL_THREAD_ADD_FETCH32 (&request->outstanding_requests, 1);
 
-    ret = ompi_osc_rdma_get_contig (sync, peer, source_address, source_handle, target_buffer, size, subreq);
+    ret = ompi_osc_rdma_get_contig (sync, peer, source_address, source_handle, target_buffer, size, subreq, 0, NULL);
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         OMPI_OSC_RDMA_REQUEST_RETURN(subreq);
         ompi_osc_rdma_request_deref (request);
@@ -618,7 +653,7 @@ static int ompi_osc_rdma_get_partial (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_
 
 static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t source_address,
                                      mca_btl_base_registration_handle_t *source_handle, void *target_buffer, size_t size,
-                                     ompi_osc_rdma_request_t *request)
+                                     ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key)
 {
     ompi_osc_rdma_module_t *module = sync->module;
     const size_t btl_alignment_mask = ALIGNMENT_MASK(module->get_alignment);
@@ -658,6 +693,8 @@ static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_p
                         if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
                             return ret;
                         }
+                        /* a notification must also cover the partial read */
+                        flags |= MCA_BTL_DES_FLAGS_RDMA_FENCE;
 
                         source_address += subsize;
                         target_buffer = (void *) ((intptr_t) target_buffer + subsize);
@@ -678,6 +715,8 @@ static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_p
                         if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
                             return ret;
                         }
+                        /* a notification must also cover the partial read */
+                        flags |= MCA_BTL_DES_FLAGS_RDMA_FENCE;
                     }
                     /* (remaining) user request is now correctly aligned */
                 }
@@ -728,7 +767,7 @@ static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_p
     do {
         ret = ompi_osc_rdma_btl_get(module, peer->data_btl_index, peer->data_endpoint,
                                     ptr, aligned_source_base, local_handle, source_handle,
-                                    aligned_len, 0, MCA_BTL_NO_ORDER,
+                                    aligned_len, flags, MCA_BTL_NO_ORDER, notify_key,
                                     ompi_osc_rdma_get_complete, request, frag);
         if (OPAL_LIKELY(OMPI_SUCCESS == ret)) {
             return OMPI_SUCCESS;
@@ -739,6 +778,9 @@ static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_p
         if (!ompi_osc_rdma_oor (ret)) {
             break;
         }
+
+        /* the btl pushed back: don't ask it to hold this one for more */
+        flags &= ~MCA_BTL_DES_FLAGS_RDMA_MORE;
 
         /* spin a bit on progress */
         for (int i = 0 ; i < 10 ; ++i) {
@@ -756,7 +798,8 @@ static int ompi_osc_rdma_get_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_p
 static inline int ompi_osc_rdma_put_w_req (ompi_osc_rdma_sync_t *sync, const void *origin_addr, int origin_count,
                                            ompi_datatype_t *origin_datatype, ompi_osc_rdma_peer_t *peer,
                                            ptrdiff_t target_disp, int target_count,
-                                           ompi_datatype_t *target_datatype, ompi_osc_rdma_request_t *request)
+                                           ompi_datatype_t *target_datatype, ompi_osc_rdma_request_t *request,
+                                           const uint64_t *notify_key)
 {
     ompi_osc_rdma_module_t *module = sync->module;
     mca_btl_base_registration_handle_t *target_handle;
@@ -793,12 +836,13 @@ static inline int ompi_osc_rdma_put_w_req (ompi_osc_rdma_sync_t *sync, const voi
 
     return ompi_osc_rdma_master (sync, (void *) origin_addr, origin_count, origin_datatype, peer,
                                  target_address, target_handle, target_count, target_datatype, request,
-                                 module->put_limit, ompi_osc_rdma_put_contig, false);
+                                 module->put_limit, ompi_osc_rdma_put_contig, false, notify_key);
 }
 
 static inline int ompi_osc_rdma_get_w_req (ompi_osc_rdma_sync_t *sync, void *origin_addr, size_t origin_count, ompi_datatype_t *origin_datatype,
                                            ompi_osc_rdma_peer_t *peer, ptrdiff_t source_disp, size_t source_count,
-                                           ompi_datatype_t *source_datatype, ompi_osc_rdma_request_t *request)
+                                           ompi_datatype_t *source_datatype, ompi_osc_rdma_request_t *request,
+                                           const uint64_t *notify_key)
 {
     ompi_osc_rdma_module_t *module = sync->module;
     mca_btl_base_registration_handle_t *source_handle;
@@ -833,7 +877,7 @@ static inline int ompi_osc_rdma_get_w_req (ompi_osc_rdma_sync_t *sync, void *ori
 
     return ompi_osc_rdma_master (sync, origin_addr, origin_count, origin_datatype, peer, source_address,
                                  source_handle, source_count, source_datatype, request,
-                                 module->get_limit, ompi_osc_rdma_get_contig, true);
+                                 module->get_limit, ompi_osc_rdma_get_contig, true, notify_key);
 }
 int ompi_osc_rdma_put (const void *origin_addr, size_t origin_count, ompi_datatype_t *origin_datatype,
                        int target_rank, ptrdiff_t target_disp, size_t target_count,
@@ -853,7 +897,7 @@ int ompi_osc_rdma_put (const void *origin_addr, size_t origin_count, ompi_dataty
     }
 
     return ompi_osc_rdma_put_w_req (sync, origin_addr, origin_count, origin_datatype, peer, target_disp,
-                                    target_count, target_datatype, NULL);
+                                    target_count, target_datatype, NULL, NULL);
 }
 
 int ompi_osc_rdma_rput (const void *origin_addr, size_t origin_count, ompi_datatype_t *origin_datatype,
@@ -880,7 +924,7 @@ int ompi_osc_rdma_rput (const void *origin_addr, size_t origin_count, ompi_datat
     rdma_request->type = OMPI_OSC_RDMA_TYPE_PUT;
 
     ret = ompi_osc_rdma_put_w_req (sync, origin_addr, origin_count, origin_datatype, peer, target_disp,
-                                   target_count, target_datatype, rdma_request);
+                                   target_count, target_datatype, rdma_request, NULL);
     if (OMPI_SUCCESS != ret) {
         OMPI_OSC_RDMA_REQUEST_RETURN(rdma_request);
         return ret;
@@ -909,7 +953,7 @@ int ompi_osc_rdma_get (void *origin_addr, size_t origin_count, ompi_datatype_t *
     }
 
     return ompi_osc_rdma_get_w_req (sync, origin_addr, origin_count, origin_datatype, peer,
-                                    source_disp, source_count, source_datatype, NULL);
+                                    source_disp, source_count, source_datatype, NULL, NULL);
 }
 
 int ompi_osc_rdma_rget (void *origin_addr, size_t origin_count, ompi_datatype_t *origin_datatype,
@@ -936,7 +980,7 @@ int ompi_osc_rdma_rget (void *origin_addr, size_t origin_count, ompi_datatype_t 
 
     rdma_request->type = OMPI_OSC_RDMA_TYPE_GET;
     ret = ompi_osc_rdma_get_w_req (sync, origin_addr, origin_count, origin_datatype, peer,
-                                   source_disp, source_count, source_datatype, rdma_request);
+                                   source_disp, source_count, source_datatype, rdma_request, NULL);
     if (OMPI_SUCCESS != ret) {
         OMPI_OSC_RDMA_REQUEST_RETURN(rdma_request);
         return ret;
@@ -960,6 +1004,25 @@ static void ompi_osc_rdma_notify_atomic_complete (void *cbdata, void *cbcontext,
 }
 
 /**
+ * @brief can this notified operation travel with the btl's notified RMA?
+ *
+ * With btl notified RMA the notification is part of the data movement: the
+ * operation carries the key the target published for the notification index,
+ * and the target's counter advances once the data has been placed (put) or
+ * read (get). That covers contiguous and non-contiguous transfers alike, since
+ * the transfer engine attaches the notification to the last btl operation and
+ * fences it behind the others. Peers reached with loads and stores never see
+ * the btl, and empty transfers have nothing to attach the notification to;
+ * both take the atomic path.
+ */
+static inline bool ompi_osc_rdma_notify_use_btl (ompi_osc_rdma_module_t *module, ompi_osc_rdma_peer_t *peer,
+                                                 size_t origin_count, size_t target_count)
+{
+    return module->use_notify_counters && !ompi_osc_rdma_peer_local_base (peer)
+        && 0 != origin_count && 0 != target_count;
+}
+
+/**
  * @brief atomically increment notification counter {notify} at {peer}
  *
  * The caller must ensure the data movement of the associated notified
@@ -968,56 +1031,6 @@ static void ompi_osc_rdma_notify_atomic_complete (void *cbdata, void *cbcontext,
  * against the sync object so that MPI_WIN_FLUSH (which must guarantee
  * the notification is visible at the target) waits for it.
  */
-/**
- * @brief can this notified put be carried by a single btl operation?
- *
- * When the btl provides notification counters the notification is a side
- * effect of the data movement: the origin targets the registration handle the
- * target published for that notification index and the adapter increments the
- * matching counter once per remote write it completes. That equivalence only
- * holds when the transfer maps to exactly one btl operation, since the counter
- * counts operations and the standard requires exactly one increment per
- * notified call, so everything that might be split or served without touching
- * the adapter has to take the atomic path instead. The counters only count
- * remote writes (see MCA_BTL_FLAGS_NOTIFIED_RMA), so a notified get always
- * takes the atomic path.
- */
-static inline bool ompi_osc_rdma_notify_single_op (ompi_osc_rdma_module_t *module, ompi_osc_rdma_peer_t *peer,
-                                                   size_t origin_count, ompi_datatype_t *origin_datatype,
-                                                   size_t target_count, ompi_datatype_t *target_datatype,
-                                                   size_t limit, size_t *size)
-{
-    size_t origin_size, target_size;
-
-    if (!module->use_notify_counters) {
-        return false;
-    }
-
-    /* a peer we can reach with loads and stores is served by a direct copy
-     * that the adapter never observes */
-    if (ompi_osc_rdma_peer_local_base (peer)) {
-        return false;
-    }
-
-    if (!ompi_datatype_is_contiguous_memory_layout (origin_datatype, origin_count)
-        || !ompi_datatype_is_contiguous_memory_layout (target_datatype, target_count)) {
-        return false;
-    }
-
-    ompi_datatype_type_size (origin_datatype, &origin_size);
-    ompi_datatype_type_size (target_datatype, &target_size);
-    origin_size *= origin_count;
-    target_size *= target_count;
-
-    if (origin_size != target_size || 0 == origin_size || origin_size > limit) {
-        return false;
-    }
-
-    *size = origin_size;
-
-    return true;
-}
-
 static int ompi_osc_rdma_notify_increment (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, int notify)
 {
     ompi_osc_rdma_module_t *module = sync->module;
@@ -1055,7 +1068,6 @@ int ompi_osc_rdma_put_notify (const void *origin_addr, size_t origin_count, ompi
     ompi_osc_rdma_module_t *module = GET_MODULE(win);
     ompi_osc_rdma_peer_t *peer;
     ompi_osc_rdma_sync_t *sync;
-    size_t size;
     int ret;
 
     OSC_RDMA_VERBOSE(MCA_BASE_VERBOSE_TRACE, "put_notify: 0x%lx, %zu, %s, %d, %d, %zu, %s, %d, %s",
@@ -1069,28 +1081,16 @@ int ompi_osc_rdma_put_notify (const void *origin_addr, size_t origin_count, ompi
         return OMPI_ERR_RMA_SYNC;
     }
 
-    /* when the btl counts operations in hardware the notification rides along
-     * with the put itself: no second operation to issue and nothing to order
-     * it against, so the origin never has to stall here */
-    if (ompi_osc_rdma_notify_single_op (module, peer, origin_count, origin_datatype, target_count,
-                                        target_datatype, module->put_limit, &size)) {
-        mca_btl_base_registration_handle_t *target_handle;
-        uint64_t target_address;
-
-        ret = osc_rdma_get_remote_segment (module, peer, target_disp, size, &target_address, &target_handle);
-        if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
-            return ret;
-        }
-
-        /* targeting the handle the peer published for this notification index
-         * is what selects which of its counters the adapter advances */
-        return ompi_osc_rdma_put_contig (sync, peer, target_address,
-                                         ompi_osc_rdma_peer_notify_handle (module, target_rank, notify),
-                                         (void *) (intptr_t) origin_addr, size, NULL);
+    /* the notification rides along with the data: no second operation to
+     * issue and nothing to order it against, so the origin never stalls here */
+    if (ompi_osc_rdma_notify_use_btl (module, peer, origin_count, target_count)) {
+        return ompi_osc_rdma_put_w_req (sync, origin_addr, origin_count, origin_datatype, peer, target_disp,
+                                        target_count, target_datatype, NULL,
+                                        ompi_osc_rdma_peer_notify_key (module, target_rank, notify));
     }
 
     ret = ompi_osc_rdma_put_w_req (sync, origin_addr, origin_count, origin_datatype, peer, target_disp,
-                                   target_count, target_datatype, NULL);
+                                   target_count, target_datatype, NULL, NULL);
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         return ret;
     }
@@ -1124,10 +1124,16 @@ int ompi_osc_rdma_get_notify (void *origin_addr, size_t origin_count, ompi_datat
         return OMPI_ERR_RMA_SYNC;
     }
 
-    /* no btl notification counter path: the counters only count remote writes,
-     * so a remote read through a notification handle would never be counted */
+    /* the btl orders the notification behind the read itself, so the origin
+     * does not wait for the data before notifying */
+    if (ompi_osc_rdma_notify_use_btl (module, peer, origin_count, source_count)) {
+        return ompi_osc_rdma_get_w_req (sync, origin_addr, origin_count, origin_datatype, peer,
+                                        source_disp, source_count, source_datatype, NULL,
+                                        ompi_osc_rdma_peer_notify_key (module, source_rank, notify));
+    }
+
     ret = ompi_osc_rdma_get_w_req (sync, origin_addr, origin_count, origin_datatype, peer,
-                                   source_disp, source_count, source_datatype, NULL);
+                                   source_disp, source_count, source_datatype, NULL, NULL);
     if (OPAL_UNLIKELY(OMPI_SUCCESS != ret)) {
         return ret;
     }

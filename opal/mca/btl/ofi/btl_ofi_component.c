@@ -219,20 +219,47 @@ static int mca_btl_ofi_component_register(void)
                                     MCA_BASE_VAR_SCOPE_READONLY,
                                     &mca_btl_ofi_component.disable_hmem);
 
-    mca_btl_ofi_component.enable_rma_event = true;
+    mca_btl_ofi_component.enable_notify = true;
     mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
-                                    "enable_rma_event",
-                                    "Request FI_RMA_EVENT so notification counters can be bound "
-                                    "to memory regions, enabling RMA with notification in a "
-                                    "single operation. It is only requested from the provider "
-                                    "and NIC already selected, so it never changes which "
-                                    "provider is used; if that provider does not offer it, "
-                                    "notification counters are simply not used.",
+                                    "enable_notify",
+                                    "Offer notified RMA: a put or get carries a key to the "
+                                    "target as remote CQ data (immediate data), and the target "
+                                    "advances the notification counter it names once the "
+                                    "operation has completed there. Used when the provider "
+                                    "supports remote CQ data of at least 4 bytes without "
+                                    "consuming receive buffers.",
                                     MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0,
                                     OPAL_INFO_LVL_5,
                                     MCA_BASE_VAR_SCOPE_READONLY,
-                                    &mca_btl_ofi_component.enable_rma_event);
+                                    &mca_btl_ofi_component.enable_notify);
 
+    mca_btl_ofi_component.notify_use_fence = -1;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "notify_use_fence",
+                                    "Order notifications behind their data with FI_FENCE, so "
+                                    "the adapter rather than the CPU enforces the ordering. "
+                                    "auto (default): when offered, except by providers known "
+                                    "to mishandle it (sockets); false: never; true: whenever "
+                                    "offered. Never changes which provider is used.",
+                                    MCA_BASE_VAR_TYPE_INT, &mca_base_var_enum_auto_bool, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.notify_use_fence);
+
+    mca_btl_ofi_component.notify_max = 1024;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "notify_max",
+                                    "Maximum number of notification counters per module "
+                                    "(1-65536)",
+                                    MCA_BASE_VAR_TYPE_INT, NULL, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.notify_max);
+    if (mca_btl_ofi_component.notify_max < 1) {
+        mca_btl_ofi_component.notify_max = 1;
+    } else if (mca_btl_ofi_component.notify_max > 65536) {
+        mca_btl_ofi_component.notify_max = 65536;
+    }
 
     /* for now we want this component to lose to the MTL. */
     module->super.btl_exclusivity = MCA_BTL_EXCLUSIVITY_HIGH - 50;
@@ -275,17 +302,29 @@ void mca_btl_ofi_exit(void)
  *   then create a BTL instance for selected interfaces
  */
 
+/* should notifications use FI_FENCE on this provider, if it offers it?
+ *
+ * The sockets provider (libfabric 1.22 and earlier) claims a connection for a
+ * fenced operation before checking the fence and keeps it while it waits,
+ * which also blocks the responses it owes its peer. When both peers have a
+ * fenced operation waiting, neither completes. */
+static bool mca_btl_ofi_fence_wanted(const struct fi_info *info)
+{
+    return mca_btl_ofi_component.enable_notify && 0 != mca_btl_ofi_component.notify_use_fence
+           && (1 == mca_btl_ofi_component.notify_use_fence
+               || 0 != strcmp(info->fabric_attr->prov_name, "sockets"));
+}
+
 /**
  * Look for a variant of {info} -- the same provider on the same NIC -- that
- * also offers FI_RMA_EVENT, so notification counters can be bound to its
- * memory regions.
+ * also offers FI_FENCE, so a notification can be ordered behind the data it
+ * announces by the adapter.
  *
- * FI_RMA_EVENT is a secondary capability, and fi_getinfo only returns
- * providers that support every secondary capability in the hints. Asking for
- * it during provider selection would therefore steer the btl to whichever
- * provider happens to offer it, e.g. a TCP provider over the RDMA NIC. Asking
- * only once a provider has been selected can add the capability but never
- * changes the choice.
+ * FI_FENCE is a secondary capability, and fi_getinfo only returns providers
+ * that support every secondary capability in the hints. Asking for it during
+ * provider selection would therefore steer the btl to whichever provider
+ * happens to offer it. Asking only once a provider has been selected can add
+ * the capability but never changes the choice.
  *
  * @param[in] info         the selected provider
  * @param[in] api_version  version the selection query succeeded with
@@ -293,10 +332,10 @@ void mca_btl_ofi_exit(void)
  * @param[in] mr_mode      memory registration modes this btl supports (likewise)
  *
  * @returns a new fi_info the caller must free, or NULL if the provider does not
- * offer FI_RMA_EVENT there. {info} remains usable either way.
+ * offer FI_FENCE there. {info} remains usable either way.
  */
-static struct fi_info *mca_btl_ofi_rma_event_info(struct fi_info *info, uint32_t api_version,
-                                                  uint64_t mode, int mr_mode)
+static struct fi_info *mca_btl_ofi_fence_info(struct fi_info *info, uint32_t api_version,
+                                              uint64_t mode, int mr_mode)
 {
     struct fi_info *hints, *info_list = NULL, *match = NULL;
     int rc;
@@ -306,22 +345,20 @@ static struct fi_info *mca_btl_ofi_rma_event_info(struct fi_info *info, uint32_t
         return NULL;
     }
 
-    hints->caps |= FI_RMA_EVENT;
+    hints->caps |= FI_FENCE;
     hints->mode = mode;
-    /* counters are registered with FI_RMA_EVENT and enabled once bound, which
-     * is what this mode asks of the application */
-    hints->domain_attr->mr_mode = mr_mode | FI_MR_RMA_EVENT;
+    hints->domain_attr->mr_mode = mr_mode;
 
     rc = fi_getinfo(api_version, NULL, NULL, 0, hints, &info_list);
     (void) fi_freeinfo(hints);
     if (0 != rc) {
-        BTL_VERBOSE(("%s does not offer FI_RMA_EVENT on %s: %s", info->fabric_attr->prov_name,
+        BTL_VERBOSE(("%s does not offer FI_FENCE on %s: %s", info->fabric_attr->prov_name,
                      info->domain_attr->name, fi_strerror(-rc)));
         return NULL;
     }
 
     for (struct fi_info *cur = info_list; NULL != cur; cur = cur->next) {
-        if ((cur->caps & FI_RMA_EVENT)
+        if ((cur->caps & FI_FENCE)
             && 0 == strcmp(cur->fabric_attr->prov_name, info->fabric_attr->prov_name)
             && 0 == strcmp(cur->domain_attr->name, info->domain_attr->name)) {
             match = fi_dupinfo(cur);
@@ -365,7 +402,7 @@ static mca_btl_base_module_t **mca_btl_ofi_component_init(int *num_btl_modules,
     struct fi_tx_attr tx_attr = {0};
     struct fi_fabric_attr fabric_attr = {0};
     struct fi_domain_attr domain_attr = {0};
-    struct fi_info *rma_event_info = NULL;
+    struct fi_info *fence_info = NULL;
     uint64_t required_caps;
     uint32_t api_version = FI_VERSION(1, 18);
 
@@ -545,20 +582,20 @@ no_hmem:
              */
             selected_info = opal_common_ofi_select_provider(info, &opal_process_info);
 
-            /* Notification counters are an optimization: try the same
-             * provider and NIC with FI_RMA_EVENT first, and use the plain
+            /* Fenced notifications are an optimization: try the same
+             * provider and NIC with FI_FENCE first, and use the plain
              * variant if that is not offered or does not initialize. */
             rc = OPAL_ERR_NOT_AVAILABLE;
-            if (mca_btl_ofi_component.enable_rma_event && !(selected_info->caps & FI_RMA_EVENT)) {
-                if (NULL != rma_event_info) {
-                    (void) fi_freeinfo(rma_event_info);
+            if (mca_btl_ofi_fence_wanted(selected_info) && !(selected_info->caps & FI_FENCE)) {
+                if (NULL != fence_info) {
+                    (void) fi_freeinfo(fence_info);
                 }
-                rma_event_info = mca_btl_ofi_rma_event_info(selected_info, api_version, hints.mode,
-                                                            hints.domain_attr->mr_mode);
-                if (NULL != rma_event_info) {
-                    rc = mca_btl_ofi_init_device(rma_event_info);
+                fence_info = mca_btl_ofi_fence_info(selected_info, api_version, hints.mode,
+                                                    hints.domain_attr->mr_mode);
+                if (NULL != fence_info) {
+                    rc = mca_btl_ofi_init_device(fence_info);
                     if (OPAL_SUCCESS == rc) {
-                        selected_info = rma_event_info;
+                        selected_info = fence_info;
                     }
                 }
             }
@@ -604,8 +641,8 @@ out:
     }
     /* freed alongside info_list: a module keeps pointers into the fi_info it
      * was initialized from */
-    if (rma_event_info) {
-        (void) fi_freeinfo(rma_event_info);
+    if (fence_info) {
+        (void) fi_freeinfo(fence_info);
     }
 
     return base_modules;
@@ -699,6 +736,25 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
 
     num_contexts_to_create = mca_btl_ofi_component.num_contexts_per_module;
 
+    /* Notified RMA carries a notification key as remote CQ data, which has
+     * to be decided before the contexts are created: their CQs must report
+     * the data, and the receive side must be bound to see it. Providers that
+     * need a posted receive buffer per remote CQ data (FI_RX_CQ_DATA) were
+     * not asked for in the hints mode, and a one-sided btl posts none. RMA,
+     * and so btl_register_mem, is only set up by mca_btl_ofi_module_alloc()
+     * for the one-sided modes. */
+    module->use_notify = mca_btl_ofi_component.enable_notify
+                         && NULL != module->super.btl_register_mem
+                         && domain_attr->cq_data_size >= 4
+                         && !(ofi_info->mode & FI_RX_CQ_DATA);
+    /* FI_FENCE orders operations on one transmit context. Without thread
+     * local storage a thread's operations are spread round robin over the
+     * contexts, so a fence on one of them would not cover the others. */
+    module->use_fence = module->use_notify && mca_btl_ofi_fence_wanted(ofi_info)
+                        && (ofi_info->caps & FI_FENCE)
+                        && (OPAL_HAVE_THREAD_LOCAL || 1 == num_contexts_to_create);
+    module->notify_write_flags = module->use_fence ? FI_FENCE : 0;
+
     /* If the domain support scalable endpoint. */
     if (domain_attr->max_ep_tx_ctx > 1 && !disable_sep) {
 
@@ -782,16 +838,17 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
     }
 #endif
 
-    /* Notification counters are bound to memory regions, so they are only
-     * meaningful when this module does RDMA at all. btl_register_mem is set
-     * by mca_btl_ofi_module_alloc() for the one-sided modes only. */
-    if ((ofi_info->caps & FI_RMA_EVENT) && NULL != module->super.btl_register_mem) {
+    if (module->use_notify) {
         module->super.btl_flags |= MCA_BTL_FLAGS_NOTIFIED_RMA;
-        module->super.btl_register_notification = mca_btl_ofi_register_notification;
-        module->super.btl_deregister_notification = mca_btl_ofi_deregister_notification;
+        module->super.btl_notification_create = mca_btl_ofi_notification_create;
+        module->super.btl_notification_destroy = mca_btl_ofi_notification_destroy;
         module->super.btl_notification_read = mca_btl_ofi_notification_read;
         module->super.btl_notification_wait = mca_btl_ofi_notification_wait;
-        BTL_VERBOSE(("%s supports notification counters", linux_device_name));
+        module->super.btl_put_notify = mca_btl_ofi_put_notify;
+        module->super.btl_get_notify = mca_btl_ofi_get_notify;
+        BTL_VERBOSE(("%s supports notified RMA (%zu bytes of remote CQ data, %s)",
+                     linux_device_name, domain_attr->cq_data_size,
+                     module->use_fence ? "fenced" : "unfenced"));
     }
 
     if (ofi_info->domain_attr->mr_mode == MCA_BTL_OFI_MR_BASIC
@@ -801,10 +858,6 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
 
     if (ofi_info->domain_attr->mr_mode & FI_MR_ENDPOINT) {
         module->use_fi_mr_bind = true;
-    }
-
-    if (ofi_info->domain_attr->mr_mode & FI_MR_RMA_EVENT) {
-        module->use_mr_rma_event = true;
     }
 
     /* create endpoint list */

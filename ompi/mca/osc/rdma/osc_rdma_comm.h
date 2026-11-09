@@ -126,8 +126,15 @@ int ompi_osc_get_data_blocking (ompi_osc_rdma_module_t *module, uint8_t btl_inde
                                 mca_btl_base_registration_handle_t *source_handle,
                                 void *data, size_t len);
 
+/**
+ * @brief put a contiguous region
+ *
+ * @param[in] flags       btl flags for the put (MCA_BTL_DES_FLAGS_RDMA_*)
+ * @param[in] notify_key  if not NULL, the btl notification key to notify the target with
+ *                        (requires a btl with MCA_BTL_FLAGS_NOTIFIED_RMA)
+ */
 int ompi_osc_rdma_put_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t target_address,
                               mca_btl_base_registration_handle_t *target_handle, void *source_buffer, size_t size,
-                              ompi_osc_rdma_request_t *request);
+                              ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key);
 
 #endif /* OMPI_OSC_RDMA_COMM_H */

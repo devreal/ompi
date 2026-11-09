@@ -26,23 +26,32 @@ void ompi_osc_rdma_atomic_complete(mca_btl_base_module_t *btl, struct mca_btl_ba
                                     void *context, void *data, int status);
 
 
+/* {notify_key}, when not NULL, notifies the target through btl notified RMA. that
+ * is only valid when the accelerated btl sets MCA_BTL_FLAGS_NOTIFIED_RMA, which
+ * module->use_notify_counters guarantees */
 static inline int
 ompi_osc_rdma_btl_put(ompi_osc_rdma_module_t *module, uint8_t btl_index,
 		      struct mca_btl_base_endpoint_t *endpoint,
 		      void *local_address, uint64_t remote_address,
 		      struct mca_btl_base_registration_handle_t *local_handle,
 		      struct mca_btl_base_registration_handle_t *remote_handle,
-		      size_t size, int flags, int order,
+		      size_t size, int flags, int order, const uint64_t *notify_key,
 		      mca_btl_base_rdma_completion_fn_t cbfunc,
 		      void *cbcontext, void *cbdata)
 {
     if (module->use_accelerated_btl) {
         mca_btl_base_module_t *btl = ompi_osc_rdma_selected_btl(module, btl_index);
+        if (NULL != notify_key) {
+            return btl->btl_put_notify(btl, endpoint, local_address, remote_address,
+                                       local_handle, remote_handle, size, flags, order,
+                                       *notify_key, cbfunc, cbcontext, cbdata);
+        }
         return btl->btl_put(btl, endpoint, local_address, remote_address,
                             local_handle, remote_handle, size, flags, order,
                             cbfunc, cbcontext, cbdata);
     } else {
         mca_btl_base_am_rdma_module_t *am_rdma = ompi_osc_rdma_selected_am_rdma(module, btl_index);
+        assert (NULL == notify_key);
         return am_rdma->am_btl_put(am_rdma, endpoint, local_address, remote_address,
                                    local_handle, remote_handle, size, flags, order,
                                    cbfunc, cbcontext, cbdata);
@@ -56,18 +65,24 @@ ompi_osc_rdma_btl_get(ompi_osc_rdma_module_t *module, uint8_t btl_index,
                       void *local_address, uint64_t remote_address,
 		      struct mca_btl_base_registration_handle_t *local_handle,
 		      struct mca_btl_base_registration_handle_t *remote_handle,
-		      size_t size, int flags, int order,
+		      size_t size, int flags, int order, const uint64_t *notify_key,
 		      mca_btl_base_rdma_completion_fn_t cbfunc,
 		      void *cbcontext, void *cbdata)
 {
 
     if (module->use_accelerated_btl) {
         mca_btl_base_module_t *btl = ompi_osc_rdma_selected_btl(module, btl_index);
+        if (NULL != notify_key) {
+            return btl->btl_get_notify(btl, endpoint, local_address, remote_address,
+                                       local_handle, remote_handle, size, flags, order,
+                                       *notify_key, cbfunc, cbcontext, cbdata);
+        }
         return btl->btl_get(btl, endpoint, local_address, remote_address,
                             local_handle, remote_handle, size, flags, order,
                             cbfunc, cbcontext, cbdata);
     } else {
         mca_btl_base_am_rdma_module_t *am_rdma = ompi_osc_rdma_selected_am_rdma(module, btl_index);
+        assert (NULL == notify_key);
         return am_rdma->am_btl_get(am_rdma, endpoint, local_address, remote_address,
                                    local_handle, remote_handle, size, flags, order,
                                    cbfunc, cbcontext, cbdata);
