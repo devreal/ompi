@@ -441,6 +441,7 @@ test/simple/no-disconnect
 test/simple/nonzero
 test/simple/add_host
 test/simple/win_notify_multi
+test/simple/notified_rma_paths
 
 oshmem/include/shmem.h
 oshmem/include/shmem_portable_platform.h

@@ -213,11 +213,10 @@ void mca_btl_ofi_rcache_init(mca_btl_ofi_module_t *module)
 static struct mca_btl_base_registration_handle_t *
 mca_btl_ofi_register_mem(struct mca_btl_base_module_t *btl,
                          struct mca_btl_base_endpoint_t *endpoint, void *base, size_t size,
-                         uint32_t flags)
+                         uint32_t flags __opal_attribute_unused__)
 {
     mca_btl_ofi_module_t *ofi_module = (mca_btl_ofi_module_t *) btl;
     mca_btl_ofi_reg_t *reg;
-    int access_flags = flags & MCA_BTL_REG_FLAG_ACCESS_ANY;
     int rc, dev_id;
     uint32_t cache_flags = 0;
     uint64_t check_addr_flags;
@@ -226,7 +225,12 @@ mca_btl_ofi_register_mem(struct mca_btl_base_module_t *btl,
         cache_flags |= MCA_RCACHE_FLAGS_ACCELERATOR_MEM;
     }
 
-    rc = ofi_module->rcache->rcache_register(ofi_module->rcache, base, size, cache_flags, access_flags,
+    // mca_btl_ofi_reg_mem always registers with full access, so ask the
+    // rcache for full access too. Otherwise a request with more rights than
+    // a cached registration makes the rcache register the same memory again,
+    // and ofi_rxm rejects the second registration's duplicate key.
+    rc = ofi_module->rcache->rcache_register(ofi_module->rcache, base, size, cache_flags,
+                                             MCA_BTL_REG_FLAG_ACCESS_ANY,
                                              (mca_rcache_base_registration_t **) &reg);
     if (OPAL_UNLIKELY(OPAL_SUCCESS != rc)) {
         return NULL;
@@ -374,6 +378,9 @@ int mca_btl_ofi_finalize(mca_btl_base_module_t *btl)
         mca_rcache_base_module_destroy(ofi_btl->rcache);
         ofi_btl->rcache = NULL;
     }
+
+    /* counters are domain objects; release any a consumer left behind */
+    mca_btl_ofi_notification_finalize(ofi_btl);
 
     /* Close basic ep before closing its attached resources. */
     if (NULL != ofi_btl->ofi_endpoint && !ofi_btl->is_scalable_ep) {

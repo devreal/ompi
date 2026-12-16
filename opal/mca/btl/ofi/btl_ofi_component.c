@@ -93,12 +93,16 @@ static int validate_info(struct fi_info *info, uint64_t required_caps, char **in
         return OPAL_ERROR;
     }
 
-    /* ofi_rxm does not fulfill FI_DELIVERY_COMPLETE requirements. Thus we
-     * exclude it if it's detected.
-     */
+    /* ofi_rxm does not promise FI_DELIVERY_COMPLETE, so it is only used
+     * when asked for (see the allow_rxm parameter) */
     if (strstr(info->fabric_attr->prov_name, "ofi_rxm")) {
-        BTL_VERBOSE(("ofi_rxm does not support FI_DELIVERY_COMPLETE"));
-        return OPAL_ERROR;
+        if (!mca_btl_ofi_component.allow_rxm) {
+            BTL_VERBOSE(("ofi_rxm does not support FI_DELIVERY_COMPLETE "
+                         "(set btl_ofi_allow_rxm to use it anyway)"));
+            return OPAL_ERROR;
+        }
+        BTL_VERBOSE(("accepting %s: remote completion relies on the endpoint "
+                     "underneath ofi_rxm", info->fabric_attr->prov_name));
     }
 
     /* we need exactly all the required bits */
@@ -219,6 +223,63 @@ static int mca_btl_ofi_component_register(void)
                                     MCA_BASE_VAR_SCOPE_READONLY,
                                     &mca_btl_ofi_component.disable_hmem);
 
+    mca_btl_ofi_component.allow_rxm = false;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "allow_rxm",
+                                    "Accept providers layered on ofi_rxm, such as "
+                                    "verbs;ofi_rxm on InfiniBand. ofi_rxm passes RMA through "
+                                    "to the connected endpoint underneath and does not "
+                                    "promise FI_DELIVERY_COMPLETE, so remote completion "
+                                    "relies on that endpoint (for verbs, a reliable connected "
+                                    "queue pair completes a write once the target has "
+                                    "acknowledged it). Its atomics are carried as messages "
+                                    "and applied by the target's progress.",
+                                    MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.allow_rxm);
+
+    mca_btl_ofi_component.enable_notify = true;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "enable_notify",
+                                    "Offer notified RMA: a put or get carries a key to the "
+                                    "target as remote CQ data (immediate data), and the target "
+                                    "advances the notification counter it names once the "
+                                    "operation has completed there. Used when the provider "
+                                    "supports remote CQ data of at least 4 bytes without "
+                                    "consuming receive buffers.",
+                                    MCA_BASE_VAR_TYPE_BOOL, NULL, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.enable_notify);
+
+    mca_btl_ofi_component.notify_use_fence = -1;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "notify_use_fence",
+                                    "Order notifications behind their data with FI_FENCE, so "
+                                    "the adapter rather than the CPU enforces the ordering. "
+                                    "auto (default): when offered, except by providers known "
+                                    "to mishandle it (sockets); false: never; true: whenever "
+                                    "offered. Never changes which provider is used.",
+                                    MCA_BASE_VAR_TYPE_INT, &mca_base_var_enum_auto_bool, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.notify_use_fence);
+
+    mca_btl_ofi_component.notify_max = 1024;
+    mca_base_component_var_register(&mca_btl_ofi_component.super.btl_version,
+                                    "notify_max",
+                                    "Maximum number of notification counters per module "
+                                    "(1-65536)",
+                                    MCA_BASE_VAR_TYPE_INT, NULL, 0, 0,
+                                    OPAL_INFO_LVL_5,
+                                    MCA_BASE_VAR_SCOPE_READONLY,
+                                    &mca_btl_ofi_component.notify_max);
+    if (mca_btl_ofi_component.notify_max < 1) {
+        mca_btl_ofi_component.notify_max = 1;
+    } else if (mca_btl_ofi_component.notify_max > 65536) {
+        mca_btl_ofi_component.notify_max = 65536;
+    }
 
     /* for now we want this component to lose to the MTL. */
     module->super.btl_exclusivity = MCA_BTL_EXCLUSIVITY_HIGH - 50;
@@ -261,6 +322,75 @@ void mca_btl_ofi_exit(void)
  *   then create a BTL instance for selected interfaces
  */
 
+/* should notifications use FI_FENCE on this provider, if it offers it?
+ *
+ * The sockets provider (libfabric 1.22 and earlier) claims a connection for a
+ * fenced operation before checking the fence and keeps it while it waits,
+ * which also blocks the responses it owes its peer. When both peers have a
+ * fenced operation waiting, neither completes. */
+static bool mca_btl_ofi_fence_wanted(const struct fi_info *info)
+{
+    return mca_btl_ofi_component.enable_notify && 0 != mca_btl_ofi_component.notify_use_fence
+           && (1 == mca_btl_ofi_component.notify_use_fence
+               || 0 != strcmp(info->fabric_attr->prov_name, "sockets"));
+}
+
+/**
+ * Look for a variant of {info} -- the same provider on the same NIC -- that
+ * also offers FI_FENCE, so a notification can be ordered behind the data it
+ * announces by the adapter.
+ *
+ * FI_FENCE is a secondary capability, and fi_getinfo only returns providers
+ * that support every secondary capability in the hints. Asking for it during
+ * provider selection would therefore steer the btl to whichever provider
+ * happens to offer it. Asking only once a provider has been selected can add
+ * the capability but never changes the choice.
+ *
+ * @param[in] info         the selected provider
+ * @param[in] api_version  version the selection query succeeded with
+ * @param[in] mode         mode bits this btl supports (as in the selection hints)
+ * @param[in] mr_mode      memory registration modes this btl supports (likewise)
+ *
+ * @returns a new fi_info the caller must free, or NULL if the provider does not
+ * offer FI_FENCE there. {info} remains usable either way.
+ */
+static struct fi_info *mca_btl_ofi_fence_info(struct fi_info *info, uint32_t api_version,
+                                              uint64_t mode, int mr_mode)
+{
+    struct fi_info *hints, *info_list = NULL, *match = NULL;
+    int rc;
+
+    hints = fi_dupinfo(info);
+    if (NULL == hints) {
+        return NULL;
+    }
+
+    hints->caps |= FI_FENCE;
+    hints->mode = mode;
+    hints->domain_attr->mr_mode = mr_mode;
+
+    rc = fi_getinfo(api_version, NULL, NULL, 0, hints, &info_list);
+    (void) fi_freeinfo(hints);
+    if (0 != rc) {
+        BTL_VERBOSE(("%s does not offer FI_FENCE on %s: %s", info->fabric_attr->prov_name,
+                     info->domain_attr->name, fi_strerror(-rc)));
+        return NULL;
+    }
+
+    for (struct fi_info *cur = info_list; NULL != cur; cur = cur->next) {
+        if ((cur->caps & FI_FENCE)
+            && 0 == strcmp(cur->fabric_attr->prov_name, info->fabric_attr->prov_name)
+            && 0 == strcmp(cur->domain_attr->name, info->domain_attr->name)) {
+            match = fi_dupinfo(cur);
+            break;
+        }
+    }
+
+    (void) fi_freeinfo(info_list);
+
+    return match;
+}
+
 static mca_btl_base_module_t **mca_btl_ofi_component_init(int *num_btl_modules,
                                                           bool enable_progress_threads,
                                                           bool enable_mpi_threads)
@@ -292,7 +422,9 @@ static mca_btl_base_module_t **mca_btl_ofi_component_init(int *num_btl_modules,
     struct fi_tx_attr tx_attr = {0};
     struct fi_fabric_attr fabric_attr = {0};
     struct fi_domain_attr domain_attr = {0};
+    struct fi_info *fence_info = NULL;
     uint64_t required_caps;
+    uint32_t api_version = FI_VERSION(1, 18);
 
     switch (mca_btl_ofi_component.mode) {
 
@@ -384,15 +516,17 @@ no_hmem:
 
     /* Do the query. The earliest version that supports FI_HMEM hints is 1.9.
      * The earliest version the explictly allow provider to call CUDA API is 1.18  */
-    rc = fi_getinfo(FI_VERSION(1, 18), NULL, NULL, 0, &hints, &info_list);
+    api_version = FI_VERSION(1, 18);
+    rc = fi_getinfo(api_version, NULL, NULL, 0, &hints, &info_list);
     if (FI_ENODATA == -rc && (hints.fabric_attr->fabric || hints.domain_attr->domain)) {
         /* Retry without fabric and domain */
         hints.fabric_attr->fabric = NULL;
         hints.domain_attr->domain = NULL;
-        rc = fi_getinfo(FI_VERSION(1, 18), NULL, NULL, 0, &hints, &info_list);
+        rc = fi_getinfo(api_version, NULL, NULL, 0, &hints, &info_list);
     }
     if (FI_ENOSYS == -rc) {
-        rc = fi_getinfo(FI_VERSION(1, 9), NULL, NULL, 0, &hints, &info_list);
+        api_version = FI_VERSION(1, 9);
+        rc = fi_getinfo(api_version, NULL, NULL, 0, &hints, &info_list);
     }
 
     if ((FI_ENODATA == -rc)
@@ -467,7 +601,27 @@ no_hmem:
              * capabilities as the initial one.
              */
             selected_info = opal_common_ofi_select_provider(info, &opal_process_info);
-            rc = mca_btl_ofi_init_device(selected_info);
+
+            /* Fenced notifications are an optimization: try the same
+             * provider and NIC with FI_FENCE first, and use the plain
+             * variant if that is not offered or does not initialize. */
+            rc = OPAL_ERR_NOT_AVAILABLE;
+            if (mca_btl_ofi_fence_wanted(selected_info) && !(selected_info->caps & FI_FENCE)) {
+                if (NULL != fence_info) {
+                    (void) fi_freeinfo(fence_info);
+                }
+                fence_info = mca_btl_ofi_fence_info(selected_info, api_version, hints.mode,
+                                                    hints.domain_attr->mr_mode);
+                if (NULL != fence_info) {
+                    rc = mca_btl_ofi_init_device(fence_info);
+                    if (OPAL_SUCCESS == rc) {
+                        selected_info = fence_info;
+                    }
+                }
+            }
+            if (OPAL_SUCCESS != rc) {
+                rc = mca_btl_ofi_init_device(selected_info);
+            }
             if (OPAL_SUCCESS == rc) {
                 info = selected_info;
                 break;
@@ -504,6 +658,11 @@ out:
     }
     if (info_list) {
         (void) fi_freeinfo(info_list);
+    }
+    /* freed alongside info_list: a module keeps pointers into the fi_info it
+     * was initialized from */
+    if (fence_info) {
+        (void) fi_freeinfo(fence_info);
     }
 
     return base_modules;
@@ -597,6 +756,32 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
 
     num_contexts_to_create = mca_btl_ofi_component.num_contexts_per_module;
 
+    /* Notified RMA carries a notification key as remote CQ data, which has
+     * to be decided before the contexts are created: their CQs must report
+     * the data, and the receive side must be bound to see it. Providers that
+     * need a posted receive buffer per remote CQ data (FI_RX_CQ_DATA) were
+     * not asked for in the hints mode, and a one-sided btl posts none. RMA,
+     * and so btl_register_mem, is only set up by mca_btl_ofi_module_alloc()
+     * for the one-sided modes. */
+    module->use_notify = mca_btl_ofi_component.enable_notify
+                         && NULL != module->super.btl_register_mem
+                         && domain_attr->cq_data_size >= 4
+                         && !(ofi_info->mode & FI_RX_CQ_DATA);
+    /* FI_FENCE orders operations on one transmit context. Without thread
+     * local storage a thread's operations are spread round robin over the
+     * contexts, so a fence on one of them would not cover the others. */
+    module->use_fence = module->use_notify && mca_btl_ofi_fence_wanted(ofi_info)
+                        && (ofi_info->caps & FI_FENCE)
+                        && (OPAL_HAVE_THREAD_LOCAL || 1 == num_contexts_to_create);
+    module->notify_write_flags = module->use_fence ? FI_FENCE : 0;
+    /* ofi_rxm leaves its direct RMA path without a memory descriptor for a
+     * zero-byte write over a provider that needs local registration (verbs),
+     * and crashes (libfabric 1.22). Its inject path copies into a buffer it
+     * registered itself. */
+    if (NULL != strstr(ofi_info->fabric_attr->prov_name, "ofi_rxm")) {
+        module->notify_write_flags |= FI_INJECT;
+    }
+
     /* If the domain support scalable endpoint. */
     if (domain_attr->max_ep_tx_ctx > 1 && !disable_sep) {
 
@@ -679,6 +864,19 @@ static int mca_btl_ofi_init_device(struct fi_info *info)
         module->super.btl_flags |= MCA_BTL_FLAGS_ACCELERATOR_RDMA;
     }
 #endif
+
+    if (module->use_notify) {
+        module->super.btl_flags |= MCA_BTL_FLAGS_NOTIFIED_RMA;
+        module->super.btl_notification_create = mca_btl_ofi_notification_create;
+        module->super.btl_notification_destroy = mca_btl_ofi_notification_destroy;
+        module->super.btl_notification_read = mca_btl_ofi_notification_read;
+        module->super.btl_notification_wait = mca_btl_ofi_notification_wait;
+        module->super.btl_put_notify = mca_btl_ofi_put_notify;
+        module->super.btl_get_notify = mca_btl_ofi_get_notify;
+        BTL_VERBOSE(("%s supports notified RMA (%zu bytes of remote CQ data, %s)",
+                     linux_device_name, domain_attr->cq_data_size,
+                     module->use_fence ? "fenced" : "unfenced"));
+    }
 
     if (ofi_info->domain_attr->mr_mode == MCA_BTL_OFI_MR_BASIC
         || ofi_info->domain_attr->mr_mode & FI_MR_VIRT_ADDR) {

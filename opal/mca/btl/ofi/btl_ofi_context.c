@@ -79,6 +79,9 @@ mca_btl_ofi_context_t *mca_btl_ofi_context_alloc_normal(struct fi_info *info,
         return NULL;
     }
 
+    OBJ_CONSTRUCT(&context->notify_pending, opal_list_t);
+    opal_atomic_lock_init(&context->notify_pending_lock, OPAL_ATOMIC_LOCK_UNLOCKED);
+
     /* Don't really need to check, just avoiding compiler warning because
      * BTL_VERBOSE is a no op in performance build and the compiler will
      * complain about unused variable. */
@@ -87,7 +90,8 @@ mca_btl_ofi_context_t *mca_btl_ofi_context_alloc_normal(struct fi_info *info,
         goto single_fail;
     }
 
-    cq_attr.format = FI_CQ_FORMAT_CONTEXT;
+    /* notifications arrive as remote CQ data, which only the data format reports */
+    cq_attr.format = btl->use_notify ? FI_CQ_FORMAT_DATA : FI_CQ_FORMAT_CONTEXT;
     cq_attr.wait_obj = FI_WAIT_NONE;
     rc = fi_cq_open(domain, &cq_attr, &context->cq, NULL);
     if (0 != rc) {
@@ -156,6 +160,11 @@ mca_btl_ofi_context_t *mca_btl_ofi_context_alloc_scalable(struct fi_info *info,
         return NULL;
     }
 
+    for (i = 0; i < num_contexts; i++) {
+        OBJ_CONSTRUCT(&contexts[i].notify_pending, opal_list_t);
+        opal_atomic_lock_init(&contexts[i].notify_pending_lock, OPAL_ATOMIC_LOCK_UNLOCKED);
+    }
+
     /* Don't really need to check, just avoiding compiler warning because
      * BTL_VERBOSE is a no op in performance build and the compiler will
      * complain about unused variable. */
@@ -190,8 +199,9 @@ mca_btl_ofi_context_t *mca_btl_ofi_context_alloc_scalable(struct fi_info *info,
             goto scalable_fail;
         }
 
-        /* create CQ */
-        cq_attr.format = FI_CQ_FORMAT_CONTEXT;
+        /* create CQ. notifications arrive as remote CQ data, which only
+         * the data format reports */
+        cq_attr.format = btl->use_notify ? FI_CQ_FORMAT_DATA : FI_CQ_FORMAT_CONTEXT;
         cq_attr.wait_obj = FI_WAIT_NONE;
         rc = fi_cq_open(domain, &cq_attr, &contexts[i].cq, NULL);
         if (0 != rc) {
@@ -206,8 +216,9 @@ mca_btl_ofi_context_t *mca_btl_ofi_context_alloc_scalable(struct fi_info *info,
             goto scalable_fail;
         }
 
-        /* bind cq to receiving  context */
-        if (TWO_SIDED_ENABLED) {
+        /* bind cq to receiving  context. a remote write that carries CQ
+         * data (a notification) also completes on the receive side */
+        if (TWO_SIDED_ENABLED || btl->use_notify) {
             rc = fi_ep_bind(contexts[i].rx_ctx, (fid_t) contexts[i].cq, FI_RECV);
             if (0 != rc) {
                 BTL_VERBOSE(
@@ -270,6 +281,8 @@ void mca_btl_ofi_context_finalize(mca_btl_ofi_context_t *context, bool scalable_
         fi_close(&context->cq->fid);
     }
 
+    OBJ_DESTRUCT(&context->notify_pending);
+
     /* Can we destruct the object that hasn't been constructed? */
     if (context->rdma_comp_list.fl_num_allocated != 0){
         OBJ_DESTRUCT(&context->rdma_comp_list);
@@ -328,6 +341,30 @@ static void inline complete_op_context(mca_btl_ofi_context_t* context,
         = (mca_btl_ofi_rdma_completion_t *) c_ctx->comp;
 
     switch (comp->type) {
+    case MCA_BTL_OFI_TYPE_GET_NOTIFY:
+        /* one of the read or the notification write finished */
+        if (OPAL_SUCCESS != rc) {
+            rdma_comp->status = rc;
+        }
+
+        if (c_ctx == &rdma_comp->comp_ctx && !((mca_btl_ofi_module_t *) comp->btl)->use_fence) {
+            /* the read has completed, so the target is done with its memory
+             * and may be told. the write's completion then finishes the get,
+             * so this one is not counted. a failed read is not notified. */
+            if (OPAL_SUCCESS == rdma_comp->status) {
+                if (OPAL_LIKELY(0 == mca_btl_ofi_post_or_queue_notify_write(context, rdma_comp))) {
+                    return;
+                }
+                rdma_comp->status = OPAL_ERROR;
+            }
+        }
+
+        if (0 != --rdma_comp->pending_ops) {
+            return;
+        }
+
+        rc = rdma_comp->status;
+        /* fall through */
     case MCA_BTL_OFI_TYPE_GET:
     case MCA_BTL_OFI_TYPE_PUT:
     case MCA_BTL_OFI_TYPE_AOP:
@@ -364,25 +401,98 @@ static void inline complete_op_context(mca_btl_ofi_context_t* context,
     opal_free_list_return(comp->my_list, (opal_free_list_item_t *) comp);
 }
 
+/* post the get_notify notification writes the provider pushed back on */
+static int mca_btl_ofi_progress_notify_pending(mca_btl_ofi_context_t *context)
+{
+    mca_btl_ofi_rdma_completion_t *comp;
+    int events = 0;
+    int ret;
+
+    opal_atomic_lock(&context->notify_pending_lock);
+    while (!opal_list_is_empty(&context->notify_pending)) {
+        comp = (mca_btl_ofi_rdma_completion_t *) opal_list_get_first(&context->notify_pending);
+        ret = mca_btl_ofi_post_notify_write(context, comp);
+        if (-FI_EAGAIN == ret) {
+            break;
+        }
+        if (OPAL_UNLIKELY(0 != ret)) {
+            BTL_ERROR(("fi_writemsg failed with %d:%s", ret, fi_strerror(-ret)));
+            MCA_BTL_OFI_ABORT();
+        }
+        (void) opal_list_remove_first(&context->notify_pending);
+        ++events;
+    }
+    opal_atomic_unlock(&context->notify_pending_lock);
+
+    return events;
+}
+
+/* read and complete the entries of a FI_CQ_FORMAT_CONTEXT CQ */
+static inline int mca_btl_ofi_cq_read_context(mca_btl_ofi_context_t *context, int *events)
+{
+    struct fi_cq_entry cq_entry[MCA_BTL_OFI_DEFAULT_MAX_CQE];
+    int ret = fi_cq_read(context->cq, &cq_entry, mca_btl_ofi_component.num_cqe_read);
+
+    for (int i = 0; i < ret; i++) {
+        if (NULL != cq_entry[i].op_context) {
+            ++*events;
+            complete_op_context(context, cq_entry[i].op_context, OPAL_SUCCESS);
+        }
+    }
+
+    return ret;
+}
+
+/* notified RMA: the CQ uses FI_CQ_FORMAT_DATA so remote CQ data (a peer's
+ * notification) is reported. kept out of line so the plain progress path keeps
+ * its small stack frame */
+static __opal_attribute_noinline__ int mca_btl_ofi_cq_read_data(mca_btl_ofi_context_t *context,
+                                                                int *events)
+{
+    struct fi_cq_data_entry cq_entry[MCA_BTL_OFI_DEFAULT_MAX_CQE];
+    int ret;
+
+    if (OPAL_UNLIKELY(!opal_list_is_empty(&context->notify_pending))) {
+        *events += mca_btl_ofi_progress_notify_pending(context);
+    }
+
+    ret = fi_cq_read(context->cq, cq_entry, mca_btl_ofi_component.num_cqe_read);
+
+    for (int i = 0; i < ret; i++) {
+        if (NULL != cq_entry[i].op_context) {
+            /* one of our own operations. some providers (sockets) also set
+             * FI_REMOTE_CQ_DATA on the origin's completion of a write that
+             * carried data, so the context, not the flag, is what tells the
+             * two apart */
+            ++*events;
+            complete_op_context(context, cq_entry[i].op_context, OPAL_SUCCESS);
+        } else if (cq_entry[i].flags & FI_REMOTE_CQ_DATA) {
+            /* a peer's notified operation has landed here (fi_cq(3): no
+             * context without FI_RX_CQ_DATA): the data is in place, so credit
+             * the counter it names */
+            ++*events;
+            mca_btl_ofi_notification_deliver(context->btl, cq_entry[i].data);
+        }
+    }
+
+    return ret;
+}
+
 int mca_btl_ofi_context_progress(mca_btl_ofi_context_t *context)
 {
 
     int ret = 0;
-    int events_read;
     int events = 0;
-    struct fi_cq_entry cq_entry[MCA_BTL_OFI_DEFAULT_MAX_CQE];
     struct fi_cq_err_entry cqerr = {0};
 
-    ret = fi_cq_read(context->cq, &cq_entry, mca_btl_ofi_component.num_cqe_read);
+    if (context->btl->use_notify) {
+        ret = mca_btl_ofi_cq_read_data(context, &events);
+    } else {
+        ret = mca_btl_ofi_cq_read_context(context, &events);
+    }
 
     if (0 < ret) {
-        events_read = ret;
-        for (int i = 0; i < events_read; i++) {
-            if (NULL != cq_entry[i].op_context) {
-                ++events;
-                complete_op_context(context, cq_entry[i].op_context, OPAL_SUCCESS);
-            }
-        }
+        /* completed above */
     } else if (OPAL_UNLIKELY(ret == -FI_EAVAIL)) {
         ret = fi_cq_readerr(context->cq, &cqerr, 0);
 

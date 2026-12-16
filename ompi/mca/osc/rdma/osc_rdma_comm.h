@@ -99,6 +99,14 @@ int ompi_osc_rdma_rget (void *origin_addr, size_t origin_count, ompi_datatype_t 
                         ompi_datatype_t *target_dt, ompi_win_t *win,
                         ompi_request_t **request);
 
+int ompi_osc_rdma_put_notify (const void *origin_addr, size_t origin_count, ompi_datatype_t *origin_dt,
+                              int target, ptrdiff_t target_disp, size_t target_count,
+                              ompi_datatype_t *target_dt, int notify, ompi_win_t *win);
+
+int ompi_osc_rdma_get_notify (void *origin_addr, size_t origin_count, ompi_datatype_t *origin_dt,
+                              int target, ptrdiff_t target_disp, size_t target_count,
+                              ompi_datatype_t *target_dt, int notify, ompi_win_t *win);
+
 /**
  * @brief read data from a remote memory region (blocking)
  *
@@ -118,8 +126,15 @@ int ompi_osc_get_data_blocking (ompi_osc_rdma_module_t *module, uint8_t btl_inde
                                 mca_btl_base_registration_handle_t *source_handle,
                                 void *data, size_t len);
 
+/**
+ * @brief put a contiguous region
+ *
+ * @param[in] flags       btl flags for the put (MCA_BTL_DES_FLAGS_RDMA_*)
+ * @param[in] notify_key  if not NULL, the btl notification key to notify the target with
+ *                        (requires a btl with MCA_BTL_FLAGS_NOTIFIED_RMA)
+ */
 int ompi_osc_rdma_put_contig (ompi_osc_rdma_sync_t *sync, ompi_osc_rdma_peer_t *peer, uint64_t target_address,
                               mca_btl_base_registration_handle_t *target_handle, void *source_buffer, size_t size,
-                              ompi_osc_rdma_request_t *request);
+                              ompi_osc_rdma_request_t *request, int flags, const uint64_t *notify_key);
 
 #endif /* OMPI_OSC_RDMA_COMM_H */

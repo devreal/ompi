@@ -17,6 +17,14 @@ the endpoint type of `FI_EP_RDM` only. This BTL does NOT support
 libfabric provider that requires local memory registration
 (`FI_MR_LOCAL`).
 
+Providers layered on `ofi_rxm` (for example `verbs;ofi_rxm` on
+InfiniBand) are skipped by default because `ofi_rxm` does not promise
+`FI_DELIVERY_COMPLETE`: it passes RMA through to the connected endpoint
+underneath, and emulates atomics with messages that the target applies
+as it progresses. Set `btl_ofi_allow_rxm` to use them; remote completion
+then relies on the endpoint underneath (a verbs reliable connected queue
+pair completes a write once the target has acknowledged it).
+
 BTL/OFI will initialize a module with ONLY the first compatible info
 returned from OFI.  This means it will rely on OFI provider to do load
 balancing. The support for multiple device might be added later.
