@@ -14,21 +14,25 @@
 
 #include "btl_ofi.h"
 #include "opal/mca/timer/base/base.h"
+#include "opal/sys/atomic.h"
 
 /**
  * Notification counters.
  *
- * A notification is a libfabric counter (fi_cntr) that this process advances
- * when a notified operation from a peer lands here. The peer names the
- * counter by a key, which it sends as the remote CQ data of an RMA write (see
- * mca_btl_ofi_put_notify / mca_btl_ofi_get_notify). The write produces a
+ * A notification is a counter in this process's memory that this process
+ * advances when a notified operation from a peer lands here. The peer names
+ * the counter by a key, which it sends as the remote CQ data of an RMA write
+ * (see mca_btl_ofi_put_notify / mca_btl_ofi_get_notify). The write produces a
  * completion in this process's CQ once its data has been placed, and progress
  * hands the key to mca_btl_ofi_notification_deliver, which increments the
  * counter.
  *
- * Because the key travels with the data, counters need no memory registration
- * of their own: every counter works with the ordinary registration of any
- * region, and creating one costs no adapter memory-region resources.
+ * Only this process's CPU ever increments a counter, so it is a plain atomic
+ * rather than a libfabric counter (fi_cntr): creating one cannot fail for
+ * lack of provider resources, and reading or advancing it never calls into
+ * the provider. Because the key travels with the data, counters need no
+ * memory registration of their own either: every counter works with the
+ * ordinary registration of any region.
  *
  * A key is a slot in the module's notification table plus that slot's
  * generation. Remote CQ data is at least 4 bytes (fi_domain(3)), which fits
@@ -40,7 +44,9 @@
 #define MCA_BTL_OFI_NOTIFY_SLOT_MASK ((1u << MCA_BTL_OFI_NOTIFY_SLOT_BITS) - 1)
 
 struct mca_btl_base_notification_t {
-    struct fid_cntr *cntr;
+    /* notifications delivered so far. progress threads working on different
+     * contexts may deliver to the same counter concurrently */
+    opal_atomic_int64_t value;
     uint64_t key;
 };
 
@@ -72,24 +78,11 @@ int mca_btl_ofi_notification_create(mca_btl_base_module_t *btl,
 {
     mca_btl_ofi_module_t *ofi_btl = (mca_btl_ofi_module_t *) btl;
     struct mca_btl_base_notification_t *notify;
-    struct fi_cntr_attr cntr_attr = {0};
     int slot = -1;
-    int rc;
 
+    /* calloc starts the counter at zero */
     notify = calloc(1, sizeof(*notify));
     if (OPAL_UNLIKELY(NULL == notify)) {
-        return OPAL_ERR_OUT_OF_RESOURCE;
-    }
-
-    /* only software increments this counter, and nothing blocks on it */
-    cntr_attr.events = FI_CNTR_EVENTS_COMP;
-    cntr_attr.wait_obj = FI_WAIT_NONE;
-
-    rc = fi_cntr_open(ofi_btl->domain, &cntr_attr, &notify->cntr, NULL);
-    if (FI_SUCCESS != rc) {
-        BTL_VERBOSE(("%s failed fi_cntr_open with err=%s", ofi_btl->linux_device_name,
-                     fi_strerror(-rc)));
-        free(notify);
         return OPAL_ERR_OUT_OF_RESOURCE;
     }
 
@@ -114,7 +107,6 @@ int mca_btl_ofi_notification_create(mca_btl_base_module_t *btl,
         OPAL_THREAD_UNLOCK(&ofi_btl->module_lock);
         BTL_VERBOSE(("%s: all %d notification counters are in use", ofi_btl->linux_device_name,
                      ofi_btl->notify_table_size));
-        (void) fi_close(&notify->cntr->fid);
         free(notify);
         return OPAL_ERR_OUT_OF_RESOURCE;
     }
@@ -137,7 +129,6 @@ int mca_btl_ofi_notification_destroy(mca_btl_base_module_t *btl,
                                      struct mca_btl_base_notification_t *notification)
 {
     mca_btl_ofi_module_t *ofi_btl = (mca_btl_ofi_module_t *) btl;
-    int rc;
 
     if (OPAL_UNLIKELY(NULL == notification)) {
         return OPAL_SUCCESS;
@@ -149,13 +140,7 @@ int mca_btl_ofi_notification_destroy(mca_btl_base_module_t *btl,
     mca_btl_ofi_notification_unlock_all(ofi_btl);
     OPAL_THREAD_UNLOCK(&ofi_btl->module_lock);
 
-    rc = fi_close(&notification->cntr->fid);
     free(notification);
-
-    if (FI_SUCCESS != rc) {
-        BTL_ERROR(("%s: error closing notification counter: %s", __func__, fi_strerror(-rc)));
-        return OPAL_ERROR;
-    }
 
     return OPAL_SUCCESS;
 }
@@ -164,7 +149,6 @@ void mca_btl_ofi_notification_deliver(mca_btl_ofi_module_t *module, uint64_t key
 {
     uint64_t slot = key & MCA_BTL_OFI_NOTIFY_SLOT_MASK;
     struct mca_btl_base_notification_t *notify;
-    int rc;
 
     if (OPAL_UNLIKELY(slot >= (uint64_t) module->notify_table_size)) {
         return;
@@ -176,20 +160,18 @@ void mca_btl_ofi_notification_deliver(mca_btl_ofi_module_t *module, uint64_t key
         return;
     }
 
-    rc = fi_cntr_add(notify->cntr, 1);
-    if (OPAL_UNLIKELY(FI_SUCCESS != rc)) {
-        BTL_ERROR(("fi_cntr_add failed with err=%s", fi_strerror(-rc)));
-        MCA_BTL_OFI_ABORT();
-    }
+    /* a reader that sees the new value goes on to read the data this
+     * completion announced. order the increment after the completion was
+     * read, as the acquire/release add of an fi_cntr did; OPAL's atomic
+     * add may be relaxed */
+    opal_atomic_wmb();
+    (void) opal_atomic_add_fetch_64(&notify->value, 1);
 }
 
 void mca_btl_ofi_notification_finalize(mca_btl_ofi_module_t *module)
 {
     for (int i = 0; i < module->notify_table_size; ++i) {
-        if (NULL != module->notify_table[i].notify) {
-            (void) fi_close(&module->notify_table[i].notify->cntr->fid);
-            free(module->notify_table[i].notify);
-        }
+        free(module->notify_table[i].notify);
     }
 
     free(module->notify_table);
@@ -203,7 +185,7 @@ int mca_btl_ofi_notification_read(mca_btl_base_module_t *btl,
 {
     (void) btl;
 
-    *value = fi_cntr_read(notification->cntr);
+    *value = (uint64_t) notification->value;
 
     return OPAL_SUCCESS;
 }
@@ -217,13 +199,14 @@ int mca_btl_ofi_notification_wait(mca_btl_base_module_t *btl,
     (void) btl;
 
     /* the counter only moves when progress processes the completions that
-     * carry notifications, so fi_cntr_wait cannot be used to block here */
+     * carry notifications, so drive progress while polling it */
     if (timeout > 0) {
         deadline = opal_timer_base_get_usec() + (opal_timer_t) timeout * 1000;
     }
 
     while (1) {
-        if (fi_cntr_read(notification->cntr) >= threshold) {
+        if ((uint64_t) notification->value >= threshold) {
+            opal_atomic_rmb();
             return OPAL_SUCCESS;
         }
 
